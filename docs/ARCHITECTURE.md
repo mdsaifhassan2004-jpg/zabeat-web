@@ -19,7 +19,7 @@ Customer Flutter App (customer_app/)     Web Operations Console (admin-panel/)
         +---------------+---------------+------------------+
         v                               v                  v
   SQLite / PostgreSQL          Local / S3 Storage    External Providers
-  (32 normalized tables)       (magic-byte checks)   • Payment (HMAC webhooks)
+  (39 normalized tables)       (magic-byte checks)   • Payment (HMAC webhooks)
                                                      • SMS / OTP
                                                      • Push (FCM v1)
                                                      • Maps / ETA (Haversine+)

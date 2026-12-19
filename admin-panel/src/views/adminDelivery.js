@@ -12,6 +12,13 @@ export async function renderAdminDelivery(container) {
 
     const approvedPartners = partners.filter((p) => p.approval_status === 'approved');
 
+    if (approvedPartners.length === 0) {
+      container.appendChild(el('div', {
+        className: 'notice-banner',
+        text: 'No approved delivery partners yet. Register a Delivery Partner account, submit onboarding, and click Approve below before assigning deliveries.',
+      }));
+    }
+
     container.appendChild(el('div', { className: 'card' }, [
       el('div', { className: 'card-header' }, [el('h3', { text: 'Delivery Partners' })]),
       dataTable(
@@ -29,20 +36,39 @@ export async function renderAdminDelivery(container) {
                   className: 'btn btn-primary btn-sm',
                   text: 'Approve',
                   onClick: async () => {
-                    await apiRequest(`/api/admin/delivery-partners/${p.id}/approval`, { method: 'POST', body: { decision: 'approved' } });
-                    toast(`${p.full_name} approved.`);
-                    reload();
+                    try {
+                      await apiRequest(`/api/admin/delivery-partners/${p.id}/approval`, { method: 'POST', body: { decision: 'approved' } });
+                      toast(`${p.full_name} approved.`);
+                      reload();
+                    } catch (err) { toast(err.message, 'error'); }
                   },
                 })
               : el('button', {
                   className: 'btn btn-danger btn-sm',
                   text: 'Suspend',
                   onClick: async () => {
-                    await apiRequest(`/api/admin/delivery-partners/${p.id}/approval`, { method: 'POST', body: { decision: 'suspended' } });
-                    toast(`${p.full_name} suspended.`);
-                    reload();
+                    try {
+                      await apiRequest(`/api/admin/delivery-partners/${p.id}/approval`, { method: 'POST', body: { decision: 'suspended' } });
+                      toast(`${p.full_name} suspended.`);
+                      reload();
+                    } catch (err) { toast(err.message, 'error'); }
                   },
                 }),
+            p.approval_status === 'pending'
+              ? el('button', {
+                  className: 'btn btn-secondary btn-sm',
+                  text: 'Reject',
+                  onClick: async () => {
+                    const reason = window.prompt('Rejection reason:', 'Incomplete verification documents');
+                    if (reason === null) return;
+                    try {
+                      await apiRequest(`/api/admin/delivery-partners/${p.id}/approval`, { method: 'POST', body: { decision: 'rejected', reason } });
+                      toast(`${p.full_name} rejected.`);
+                      reload();
+                    } catch (err) { toast(err.message, 'error'); }
+                  },
+                })
+              : null,
           ]),
         ]),
         'No delivery partners registered yet.'

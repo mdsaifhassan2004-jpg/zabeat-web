@@ -55,8 +55,10 @@ export async function renderAdminMarketing(container) {
             className: 'btn btn-secondary btn-sm',
             text: c.is_active ? 'Disable' : 'Enable',
             onClick: async () => {
-              await apiRequest(`/api/admin/coupons/${c.id}`, { method: 'PATCH', body: { isActive: !c.is_active } });
-              reload();
+              try {
+                await apiRequest(`/api/admin/coupons/${c.id}`, { method: 'PATCH', body: { isActive: !c.is_active } });
+                reload();
+              } catch (err) { toast(err.message, 'error'); }
             },
           }),
         ]),

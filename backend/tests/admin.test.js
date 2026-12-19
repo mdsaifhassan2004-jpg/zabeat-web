@@ -5,7 +5,7 @@ import { createTestHarness } from './helpers.js';
 test('admin: dashboard KPIs, customer deactivation revokes tokens, marketing broadcast & settings', async () => {
   const h = await createTestHarness();
   try {
-    const adminCreds = h.createAdminAccount();
+    const adminCreds = await h.createAdminAccount();
     const adminToken = await h.loginToken(adminCreds.email, adminCreds.password);
     const cust = await h.registerAndToken({ fullName: 'Hana', email: 'hana@test.io', role: 'customer' });
 

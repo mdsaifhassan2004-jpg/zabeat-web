@@ -20,6 +20,9 @@ class ZabeatUser {
     required this.role,
     this.email,
     this.phone,
+    this.avatarUrl,
+    this.createdAt,
+    this.lastLoginAt,
     this.emailVerified = false,
     this.phoneVerified = false,
   });
@@ -29,6 +32,9 @@ class ZabeatUser {
   final String role;
   final String? email;
   final String? phone;
+  final String? avatarUrl;
+  final String? createdAt;
+  final String? lastLoginAt;
   final bool emailVerified;
   final bool phoneVerified;
 
@@ -38,6 +44,9 @@ class ZabeatUser {
         role: j['role'] as String? ?? 'customer',
         email: j['email'] as String?,
         phone: j['phone'] as String?,
+        avatarUrl: j['avatarUrl'] as String? ?? j['avatar_url'] as String?,
+        createdAt: j['createdAt'] as String? ?? j['created_at'] as String?,
+        lastLoginAt: j['lastLoginAt'] as String? ?? j['last_login_at'] as String?,
         emailVerified: _toBool(j['emailVerified']),
         phoneVerified: _toBool(j['phoneVerified']),
       );
@@ -243,15 +252,22 @@ class MenuCategorySection {
 }
 
 class CategoryModel {
-  const CategoryModel({required this.id, required this.name, required this.slug});
+  const CategoryModel({
+    required this.id,
+    required this.name,
+    required this.slug,
+    this.imageUrl,
+  });
   final String id;
   final String name;
   final String slug;
+  final String? imageUrl;
 
   factory CategoryModel.fromJson(Map<String, dynamic> j) => CategoryModel(
         id: j['id'] as String? ?? '',
         name: j['name'] as String? ?? '',
         slug: j['slug'] as String? ?? '',
+        imageUrl: j['imageUrl'] as String? ?? j['image_url'] as String?,
       );
 }
 
@@ -261,9 +277,13 @@ class AddressModel {
     required this.label,
     required this.recipientName,
     required this.line1,
+    this.line2,
+    this.landmark,
     required this.city,
     required this.state,
     required this.postalCode,
+    this.latitude,
+    this.longitude,
     this.isDefault = false,
   });
 
@@ -271,9 +291,13 @@ class AddressModel {
   final String label;
   final String recipientName;
   final String line1;
+  final String? line2;
+  final String? landmark;
   final String city;
   final String state;
   final String postalCode;
+  final double? latitude;
+  final double? longitude;
   final bool isDefault;
 
   String get shortText => '$label · $line1, $city';
@@ -283,9 +307,13 @@ class AddressModel {
         label: j['label'] as String? ?? 'Home',
         recipientName: j['recipient_name'] as String? ?? '',
         line1: j['line1'] as String? ?? '',
+        line2: j['line2'] as String?,
+        landmark: j['landmark'] as String?,
         city: j['city'] as String? ?? '',
         state: j['state'] as String? ?? '',
         postalCode: j['postal_code'] as String? ?? '',
+        latitude: j['latitude'] == null ? null : _toDouble(j['latitude']),
+        longitude: j['longitude'] == null ? null : _toDouble(j['longitude']),
         isDefault: _toBool(j['is_default']),
       );
 }
@@ -300,6 +328,10 @@ class CartItemModel {
     required this.quantity,
     required this.isVeg,
     required this.halalStatus,
+    this.imageUrl,
+    this.customizationTotal = 0,
+    this.isAvailable = true,
+    this.customizations = const <FoodCustomization>[],
     this.specialInstructions = '',
   });
 
@@ -311,6 +343,10 @@ class CartItemModel {
   final int quantity;
   final bool isVeg;
   final String halalStatus;
+  final String? imageUrl;
+  final double customizationTotal;
+  final bool isAvailable;
+  final List<FoodCustomization> customizations;
   final String specialInstructions;
 
   factory CartItemModel.fromJson(Map<String, dynamic> j) => CartItemModel(
@@ -322,6 +358,13 @@ class CartItemModel {
         quantity: _toInt(j['quantity'], 1),
         isVeg: _toBool(j['isVeg']),
         halalStatus: j['halalStatus'] as String? ?? 'unverified',
+        imageUrl: j['imageUrl'] as String? ?? j['image_url'] as String?,
+        customizationTotal: _toDouble(j['customizationTotal']),
+        isAvailable: j.containsKey('isAvailable') ? _toBool(j['isAvailable']) : true,
+        customizations: (j['customizations'] as List<dynamic>? ?? const <dynamic>[])
+            .whereType<Map<String, dynamic>>()
+            .map(FoodCustomization.fromJson)
+            .toList(),
         specialInstructions: j['specialInstructions'] as String? ?? '',
       );
 }
@@ -390,14 +433,22 @@ class OrderModel {
     required this.currency,
     required this.totalAmount,
     required this.createdAt,
+    this.subtotalAmount = 0,
+    this.taxAmount = 0,
+    this.deliveryFee = 0,
+    this.discountAmount = 0,
     this.restaurantName,
+    this.restaurantPhone,
+    this.restaurantAddress,
     this.deliveryOtp,
     this.estimatedDeliveryMin,
     this.partnerName,
     this.partnerPhone,
+    this.addressSnapshot = const <String, dynamic>{},
     this.statusHistory = const <Map<String, dynamic>>[],
     this.items = const <Map<String, dynamic>>[],
     this.latestLocations = const <Map<String, dynamic>>[],
+    this.refunds = const <Map<String, dynamic>>[],
     this.hasReview = false,
   });
 
@@ -408,20 +459,37 @@ class OrderModel {
   final String paymentStatus;
   final String currency;
   final double totalAmount;
+  final double subtotalAmount;
+  final double taxAmount;
+  final double deliveryFee;
+  final double discountAmount;
   final String createdAt;
   final String? restaurantName;
+  final String? restaurantPhone;
+  final String? restaurantAddress;
   final String? deliveryOtp;
   final int? estimatedDeliveryMin;
   final String? partnerName;
   final String? partnerPhone;
+  final Map<String, dynamic> addressSnapshot;
   final List<Map<String, dynamic>> statusHistory;
   final List<Map<String, dynamic>> items;
   final List<Map<String, dynamic>> latestLocations;
+  final List<Map<String, dynamic>> refunds;
   final bool hasReview;
+
+  bool get isActive => !const <String>['delivered', 'cancelled', 'refunded'].contains(status);
+  bool get isCancellable => status == 'pending' || status == 'confirmed';
 
   factory OrderModel.fromJson(Map<String, dynamic> j) {
     final Map<String, dynamic>? rest = j['restaurant'] as Map<String, dynamic>?;
     final Map<String, dynamic>? dp = j['deliveryPartner'] as Map<String, dynamic>?;
+    final String? restAddr = rest == null
+        ? null
+        : <String>[
+            if ((rest['address_line1'] as String? ?? '').isNotEmpty) rest['address_line1'] as String,
+            if ((rest['city'] as String? ?? '').isNotEmpty) rest['city'] as String,
+          ].join(', ');
     return OrderModel(
       id: j['id'] as String? ?? '',
       orderNumber: j['order_number'] as String? ?? '',
@@ -430,12 +498,19 @@ class OrderModel {
       paymentStatus: j['payment_status'] as String? ?? 'pending',
       currency: j['currency'] as String? ?? 'INR',
       totalAmount: _toDouble(j['total_amount']),
+      subtotalAmount: _toDouble(j['subtotal_amount']),
+      taxAmount: _toDouble(j['tax_amount']),
+      deliveryFee: _toDouble(j['delivery_fee']),
+      discountAmount: _toDouble(j['discount_amount']),
       createdAt: j['created_at'] as String? ?? '',
       restaurantName: j['restaurant_name'] as String? ?? rest?['name'] as String?,
+      restaurantPhone: rest?['phone'] as String?,
+      restaurantAddress: restAddr?.isEmpty == true ? null : restAddr,
       deliveryOtp: j['deliveryOtp'] as String?,
       estimatedDeliveryMin: j['estimated_delivery_min'] == null ? null : _toInt(j['estimated_delivery_min']),
       partnerName: dp?['full_name'] as String?,
       partnerPhone: dp?['phone'] as String?,
+      addressSnapshot: (j['addressSnapshot'] as Map<String, dynamic>?) ?? const <String, dynamic>{},
       statusHistory: (j['statusHistory'] as List<dynamic>? ?? const <dynamic>[])
           .whereType<Map<String, dynamic>>()
           .toList(),
@@ -443,6 +518,9 @@ class OrderModel {
           .whereType<Map<String, dynamic>>()
           .toList(),
       latestLocations: (j['latestLocations'] as List<dynamic>? ?? const <dynamic>[])
+          .whereType<Map<String, dynamic>>()
+          .toList(),
+      refunds: (j['refunds'] as List<dynamic>? ?? const <dynamic>[])
           .whereType<Map<String, dynamic>>()
           .toList(),
       hasReview: j['review'] != null,

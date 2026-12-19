@@ -13,7 +13,7 @@ import {
   parsePagination,
 } from '../../utils/validator.js';
 import { sendJson } from '../../utils/http.js';
-import { requireAuth, requireRoles } from '../../middleware/auth.js';
+import { requireRoles } from '../../middleware/auth.js';
 import { getSetting } from '../../services/earningsService.js';
 
 function mapRestaurantPublic(row, etaInfo = null) {
@@ -61,8 +61,8 @@ function mapRestaurantPublic(row, etaInfo = null) {
   };
 }
 
-function assertOwnsRestaurant(db, restaurantId, user) {
-  const rest = db.get('SELECT * FROM restaurants WHERE id = ?', [restaurantId]);
+async function assertOwnsRestaurant(db, restaurantId, user) {
+  const rest = await db.get('SELECT * FROM restaurants WHERE id = ?', [restaurantId]);
   if (!rest) throw notFound('Restaurant not found');
   if (user.role !== 'super_admin' && user.role !== 'admin' && rest.owner_user_id !== user.id) {
     throw forbidden('You do not own this restaurant');
@@ -74,12 +74,12 @@ export function registerRestaurantRoutes(router) {
   // =========================================================
   // Public Discovery Endpoints (approved & active only)
   // =========================================================
-  router.get('/api/home', (ctx) => {
+  router.get('/api/home', async (ctx) => {
     const { db, query, providers } = ctx;
     const userLat = validateNumber(query.lat, { min: -90, max: 90, required: false });
     const userLng = validateNumber(query.lng, { min: -180, max: 180, required: false });
-    const perKmFee = Number(getSetting(db, 'per_km_delivery_fee', ctx.config.defaults.perKmDeliveryFee));
-    const avgSpeedKmh = Number(getSetting(db, 'avg_delivery_speed_kmh', ctx.config.defaults.avgSpeedKmh));
+    const perKmFee = Number(await getSetting(db, 'per_km_delivery_fee', ctx.config.defaults.perKmDeliveryFee));
+    const avgSpeedKmh = Number(await getSetting(db, 'avg_delivery_speed_kmh', ctx.config.defaults.avgSpeedKmh));
 
     const enrich = (r) => {
       const eta = providers.maps.estimateDistanceAndEta({
@@ -94,16 +94,16 @@ export function registerRestaurantRoutes(router) {
     };
 
     const activeWhere = "approval_status = 'approved' AND is_active = 1";
-    const featured = db.all(`SELECT * FROM restaurants WHERE ${activeWhere} AND is_featured = 1 ORDER BY rating_avg DESC LIMIT 10`).map(enrich);
-    const nearbyRaw = db.all(`SELECT * FROM restaurants WHERE ${activeWhere} ORDER BY rating_avg DESC LIMIT 30`).map(enrich);
+    const featured = (await db.all(`SELECT * FROM restaurants WHERE ${activeWhere} AND is_featured = 1 ORDER BY rating_avg DESC LIMIT 10`)).map(enrich);
+    const nearbyRaw = (await db.all(`SELECT * FROM restaurants WHERE ${activeWhere} ORDER BY rating_avg DESC LIMIT 30`)).map(enrich);
     const nearby = [...nearbyRaw].sort((a, b) => {
       if (a.distanceKm !== null && b.distanceKm !== null) return a.distanceKm - b.distanceKm;
       return b.ratingAvg - a.ratingAvg;
     }).slice(0, 10);
 
-    const recommended = db.all(`SELECT * FROM restaurants WHERE ${activeWhere} ORDER BY rating_avg DESC, rating_count DESC LIMIT 10`).map(enrich);
+    const recommended = (await db.all(`SELECT * FROM restaurants WHERE ${activeWhere} ORDER BY rating_avg DESC, rating_count DESC LIMIT 10`)).map(enrich);
 
-    const popularDishes = db.all(
+    const popularDishes = await db.all(
       `SELECT fi.id, fi.restaurant_id, fi.category_id, fi.name, fi.description, fi.price, fi.image_url,
               fi.is_veg, fi.halal_status, fi.spice_level, fi.is_available,
               r.name AS restaurant_name, r.halal_status AS restaurant_halal_status, r.avg_prep_time_min
@@ -114,12 +114,12 @@ export function registerRestaurantRoutes(router) {
        LIMIT 16`
     );
 
-    const categories = db.all(
+    const categories = await db.all(
       'SELECT id, name, slug, description, image_url FROM food_categories WHERE restaurant_id IS NULL AND is_active = 1 ORDER BY sort_order ASC, name ASC'
     );
 
     const now = new Date().toISOString();
-    const banners = db.all(
+    const banners = await db.all(
       `SELECT id, title, subtitle, image_url, cta_type, cta_value
        FROM promotional_banners
        WHERE is_active = 1 AND (starts_at IS NULL OR starts_at <= ?) AND (ends_at IS NULL OR ends_at >= ?)
@@ -127,7 +127,7 @@ export function registerRestaurantRoutes(router) {
       [now, now]
     );
 
-    const offers = db.all(
+    const offers = await db.all(
       `SELECT id, code, title, description, discount_type, discount_value, min_order_amount, max_discount_amount, ends_at
        FROM coupons
        WHERE is_active = 1 AND (starts_at IS NULL OR starts_at <= ?) AND (ends_at IS NULL OR ends_at >= ?)
@@ -146,20 +146,23 @@ export function registerRestaurantRoutes(router) {
     });
   });
 
-  router.get('/api/restaurants', (ctx) => {
+  router.get('/api/restaurants', async (ctx) => {
     const { db, query, providers } = ctx;
     const { page, limit, offset } = parsePagination(query);
     const where = ["approval_status = 'approved'", 'is_active = 1'];
     const params = [];
 
     if (query.q) {
-      const like = `%${String(query.q).trim()}%`;
-      where.push('(name LIKE ? OR description LIKE ? OR cuisine_types_json LIKE ? OR city LIKE ?)');
-      params.push(like, like, like, like);
+      const like = `%${String(query.q).trim().toLowerCase()}%`;
+      where.push(
+        `(LOWER(name) LIKE ? OR LOWER(description) LIKE ? OR LOWER(cuisine_types_json) LIKE ? OR LOWER(city) LIKE ?
+          OR EXISTS (SELECT 1 FROM food_items fi WHERE fi.restaurant_id = restaurants.id AND fi.is_available = 1 AND LOWER(fi.name) LIKE ?))`
+      );
+      params.push(like, like, like, like, like);
     }
     if (query.cuisine) {
-      where.push('cuisine_types_json LIKE ?');
-      params.push(`%${String(query.cuisine).trim()}%`);
+      where.push('LOWER(cuisine_types_json) LIKE ?');
+      params.push(`%${String(query.cuisine).trim().toLowerCase()}%`);
     }
     if (query.city) {
       where.push('LOWER(city) = LOWER(?)');
@@ -180,16 +183,27 @@ export function registerRestaurantRoutes(router) {
       where.push('is_accepting_orders = 1');
     }
 
-    const total = db.get(`SELECT COUNT(*) AS cnt FROM restaurants WHERE ${where.join(' AND ')}`, params).cnt;
-    const rows = db.all(
-      `SELECT * FROM restaurants WHERE ${where.join(' AND ')} ORDER BY is_featured DESC, rating_avg DESC, created_at DESC LIMIT ? OFFSET ?`,
+    const sortMap = {
+      recommended: 'is_featured DESC, rating_avg DESC, rating_count DESC, created_at DESC',
+      rating: 'rating_avg DESC, rating_count DESC, is_featured DESC',
+      popular: 'rating_count DESC, rating_avg DESC, is_featured DESC',
+      delivery_time: 'avg_prep_time_min ASC, rating_avg DESC',
+      price_low: 'price_tier ASC, rating_avg DESC',
+      price_high: 'price_tier DESC, rating_avg DESC',
+    };
+    const sortKey = String(query.sort || 'recommended').trim().toLowerCase();
+    const orderBy = sortMap[sortKey] || sortMap.recommended;
+
+    const total = (await db.get(`SELECT COUNT(*) AS cnt FROM restaurants WHERE ${where.join(' AND ')}`, params)).cnt;
+    const rows = await db.all(
+      `SELECT * FROM restaurants WHERE ${where.join(' AND ')} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
 
     const userLat = validateNumber(query.lat, { min: -90, max: 90, required: false });
     const userLng = validateNumber(query.lng, { min: -180, max: 180, required: false });
-    const perKmFee = Number(getSetting(db, 'per_km_delivery_fee', ctx.config.defaults.perKmDeliveryFee));
-    const avgSpeedKmh = Number(getSetting(db, 'avg_delivery_speed_kmh', ctx.config.defaults.avgSpeedKmh));
+    const perKmFee = Number(await getSetting(db, 'per_km_delivery_fee', ctx.config.defaults.perKmDeliveryFee));
+    const avgSpeedKmh = Number(await getSetting(db, 'avg_delivery_speed_kmh', ctx.config.defaults.avgSpeedKmh));
 
     const restaurants = rows.map((r) => {
       const eta = providers.maps.estimateDistanceAndEta({
@@ -203,18 +217,51 @@ export function registerRestaurantRoutes(router) {
       return mapRestaurantPublic(r, { ...eta, perKmFee });
     });
 
-    sendJson(ctx.res, 200, { restaurants, pagination: { page, limit, total } });
+    let foodItems = [];
+    if (query.q || query.cuisine) {
+      const itemWhere = ["r.approval_status = 'approved'", 'r.is_active = 1'];
+      const itemParams = [];
+      if (query.q) {
+        const like = `%${String(query.q).trim().toLowerCase()}%`;
+        itemWhere.push('(LOWER(fi.name) LIKE ? OR LOWER(fi.description) LIKE ? OR LOWER(r.name) LIKE ? OR LOWER(fc.name) LIKE ?)');
+        itemParams.push(like, like, like, like);
+      }
+      if (query.cuisine) {
+        const cLike = `%${String(query.cuisine).trim().toLowerCase()}%`;
+        itemWhere.push('(LOWER(fc.name) LIKE ? OR LOWER(r.cuisine_types_json) LIKE ?)');
+        itemParams.push(cLike, cLike);
+      }
+      if (query.halalVerified === 'true' || query.halalVerified === '1') {
+        itemWhere.push("r.halal_status = 'verified'");
+      }
+      if (query.openNow === 'true' || query.openNow === '1') {
+        itemWhere.push('r.is_accepting_orders = 1');
+      }
+      foodItems = await db.all(
+        `SELECT fi.id, fi.restaurant_id, fi.category_id, fi.name, fi.description, fi.price, fi.image_url,
+                fi.is_veg, fi.halal_status, fi.is_available, r.name AS restaurant_name
+         FROM food_items fi
+         JOIN restaurants r ON r.id = fi.restaurant_id
+         LEFT JOIN food_categories fc ON fc.id = fi.category_id
+         WHERE ${itemWhere.join(' AND ')}
+         ORDER BY fi.is_available DESC, fi.is_popular DESC, fi.name ASC
+         LIMIT 20`,
+        itemParams
+      );
+    }
+
+    sendJson(ctx.res, 200, { restaurants, foodItems, pagination: { page, limit, total } });
   });
 
-  router.get('/api/restaurants/:id', (ctx) => {
+  router.get('/api/restaurants/:id', async (ctx) => {
     const { db, params, res } = ctx;
-    const row = db.get(
+    const row = await db.get(
       "SELECT * FROM restaurants WHERE (id = ? OR slug = ?) AND approval_status = 'approved' AND is_active = 1",
       [params.id, params.id]
     );
     if (!row) throw notFound('Restaurant not found');
 
-    const categories = db.all(
+    const categories = await db.all(
       `SELECT id, name, description, image_url, sort_order
        FROM food_categories
        WHERE (restaurant_id = ? OR (restaurant_id IS NULL AND id IN (SELECT DISTINCT category_id FROM food_items WHERE restaurant_id = ?)))
@@ -223,11 +270,11 @@ export function registerRestaurantRoutes(router) {
       [row.id, row.id]
     );
 
-    const items = db.all(
+    const items = await db.all(
       'SELECT * FROM food_items WHERE restaurant_id = ? ORDER BY sort_order ASC, name ASC',
       [row.id]
     );
-    const customizations = db.all(
+    const customizations = await db.all(
       `SELECT fc.* FROM food_customizations fc
        JOIN food_items fi ON fi.id = fc.food_item_id
        WHERE fi.restaurant_id = ? AND fc.is_available = 1
@@ -271,7 +318,7 @@ export function registerRestaurantRoutes(router) {
         })),
     }));
 
-    const reviews = db.all(
+    const reviews = await db.all(
       `SELECT rv.id, rv.restaurant_rating, rv.delivery_rating, rv.comment, rv.created_at, u.full_name AS customer_name
        FROM reviews rv
        JOIN users u ON u.id = rv.customer_user_id
@@ -280,7 +327,7 @@ export function registerRestaurantRoutes(router) {
       [row.id]
     );
 
-    const promotions = db.all(
+    const promotions = await db.all(
       `SELECT id, title, description, discount_type, discount_value, min_order_amount, ends_at
        FROM restaurant_promotions
        WHERE restaurant_id = ? AND is_active = 1`,
@@ -298,14 +345,14 @@ export function registerRestaurantRoutes(router) {
   // =========================================================
   // Restaurant Owner Portal Endpoints
   // =========================================================
-  router.get('/api/partner/restaurants', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
+  router.get('/api/partner/restaurants', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
     const rows = ctx.user.role === 'restaurant_owner'
-      ? ctx.db.all('SELECT * FROM restaurants WHERE owner_user_id = ? ORDER BY created_at DESC', [ctx.user.id])
-      : ctx.db.all('SELECT * FROM restaurants ORDER BY created_at DESC');
+      ? await ctx.db.all('SELECT * FROM restaurants WHERE owner_user_id = ? ORDER BY created_at DESC', [ctx.user.id])
+      : await ctx.db.all('SELECT * FROM restaurants ORDER BY created_at DESC');
     sendJson(ctx.res, 200, { restaurants: rows });
   });
 
-  router.post('/api/partner/restaurants', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
+  router.post('/api/partner/restaurants', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
     const { body, db, user, res } = ctx;
     const name = cleanString(body.name, { min: 2, max: 140, field: 'name' });
     const description = cleanString(body.description || '', { max: 1500, field: 'description' });
@@ -333,7 +380,7 @@ export function registerRestaurantRoutes(router) {
 
     // CRITICAL: Always initialize as approval_status='pending' and halal_status='unverified'.
     // Never auto-claim halal certification or public listing before admin verification.
-    db.run(
+    await db.run(
       `INSERT INTO restaurants (
         id, owner_user_id, name, slug, description, cuisine_types_json, phone, email,
         address_line1, address_line2, city, state, postal_code, latitude, longitude,
@@ -351,21 +398,21 @@ export function registerRestaurantRoutes(router) {
     );
 
     sendJson(res, 201, {
-      restaurant: db.get('SELECT * FROM restaurants WHERE id = ?', [id]),
+      restaurant: await db.get('SELECT * FROM restaurants WHERE id = ?', [id]),
       notice: 'Restaurant registered in pending approval status with unverified halal status. Submit documents and halal verification details for admin review.',
     });
   });
 
-  router.patch('/api/partner/restaurants/:id', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
+  router.patch('/api/partner/restaurants/:id', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
     const { body, db, params, user, res } = ctx;
-    const rest = assertOwnsRestaurant(db, params.id, user);
+    const rest = await assertOwnsRestaurant(db, params.id, user);
 
     // Owner cannot self-approve or self-verify halal status.
     if (user.role === 'restaurant_owner' && (body.approvalStatus !== undefined || body.halalStatus !== undefined)) {
       throw forbidden('Only administrators can change approval status or halal verification status.');
     }
 
-    db.run(
+    await db.run(
       `UPDATE restaurants
        SET name = ?, description = ?, cuisine_types_json = ?, phone = ?, email = ?,
            address_line1 = ?, address_line2 = ?, city = ?, state = ?, postal_code = ?,
@@ -399,15 +446,15 @@ export function registerRestaurantRoutes(router) {
         params.id,
       ]
     );
-    sendJson(res, 200, { restaurant: db.get('SELECT * FROM restaurants WHERE id = ?', [params.id]) });
+    sendJson(res, 200, { restaurant: await db.get('SELECT * FROM restaurants WHERE id = ?', [params.id]) });
   });
 
   // Submit restaurant / halal verification documents
-  router.post('/api/partner/restaurants/:id/documents', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
+  router.post('/api/partner/restaurants/:id/documents', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
     const { body, db, params, user, res } = ctx;
-    assertOwnsRestaurant(db, params.id, user);
+    await assertOwnsRestaurant(db, params.id, user);
     const fileId = cleanString(body.fileId, { min: 1, max: 100, field: 'fileId' });
-    const file = db.get('SELECT id, owner_user_id FROM uploaded_files WHERE id = ?', [fileId]);
+    const file = await db.get('SELECT id, owner_user_id FROM uploaded_files WHERE id = ?', [fileId]);
     if (!file) throw notFound('Uploaded file not found');
     if (file.owner_user_id !== user.id && user.role === 'restaurant_owner') {
       throw forbidden('Cannot attach a file uploaded by another user');
@@ -419,17 +466,17 @@ export function registerRestaurantRoutes(router) {
       'docType'
     );
     const id = randomId();
-    db.run(
+    await db.run(
       `INSERT INTO restaurant_documents (id, restaurant_id, file_id, doc_type, document_number, expires_at, review_status)
        VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
       [id, params.id, fileId, docType, optionalString(body.documentNumber, { max: 120 }), optionalString(body.expiresAt, { max: 40 })]
     );
-    sendJson(res, 201, { document: db.get('SELECT * FROM restaurant_documents WHERE id = ?', [id]) });
+    sendJson(res, 201, { document: await db.get('SELECT * FROM restaurant_documents WHERE id = ?', [id]) });
   });
 
-  router.get('/api/partner/restaurants/:id/documents', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
-    assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
-    const docs = ctx.db.all(
+  router.get('/api/partner/restaurants/:id/documents', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
+    await assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
+    const docs = await ctx.db.all(
       `SELECT rd.*, uf.original_name, uf.mime_type, uf.size_bytes
        FROM restaurant_documents rd
        JOIN uploaded_files uf ON uf.id = rd.file_id
@@ -437,7 +484,7 @@ export function registerRestaurantRoutes(router) {
        ORDER BY rd.created_at DESC`,
       [ctx.params.id]
     );
-    const verifications = ctx.db.all(
+    const verifications = await ctx.db.all(
       'SELECT * FROM restaurant_verifications WHERE restaurant_id = ? ORDER BY created_at DESC',
       [ctx.params.id]
     );
@@ -445,50 +492,50 @@ export function registerRestaurantRoutes(router) {
   });
 
   // Request Halal Verification (moves status to pending_review ONLY — never verified!)
-  router.post('/api/partner/restaurants/:id/halal-verification', requireRoles('restaurant_owner'), (ctx) => {
+  router.post('/api/partner/restaurants/:id/halal-verification', requireRoles('restaurant_owner'), async (ctx) => {
     const { body, db, params, user, res } = ctx;
-    assertOwnsRestaurant(db, params.id, user);
+    await assertOwnsRestaurant(db, params.id, user);
     const certifyingBody = cleanString(body.certifyingBody, { min: 2, max: 160, field: 'certifyingBody' });
     const certificateNumber = cleanString(body.certificateNumber, { min: 2, max: 120, field: 'certificateNumber' });
     const certificateExpiresAt = optionalString(body.certificateExpiresAt, { max: 40 });
     const declarationNotes = cleanString(body.declarationNotes || '', { max: 1000 });
 
     const id = randomId();
-    db.transaction(() => {
-      db.run(
+    await db.transaction(async () => {
+      await db.run(
         `INSERT INTO restaurant_verifications (id, restaurant_id, verification_type, status, certifying_body, certificate_number, certificate_expires_at, declaration_notes, submitted_by)
          VALUES (?, ?, 'halal', 'pending_review', ?, ?, ?, ?, ?)`,
         [id, params.id, certifyingBody, certificateNumber, certificateExpiresAt, declarationNotes, user.id]
       );
-      db.run(
+      await db.run(
         "UPDATE restaurants SET halal_status = 'pending_review', updated_at = ? WHERE id = ?",
         [new Date().toISOString(), params.id]
       );
     });
 
     sendJson(res, 201, {
-      verification: db.get('SELECT * FROM restaurant_verifications WHERE id = ?', [id]),
+      verification: await db.get('SELECT * FROM restaurant_verifications WHERE id = ?', [id]),
       message: 'Halal verification request submitted. Status is pending_review until an administrator verifies your documents.',
     });
   });
 
   // Restaurant Food Categories
-  router.get('/api/partner/restaurants/:id/categories', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
-    assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
-    const categories = ctx.db.all(
-      'SELECT * FROM food_categories WHERE restaurant_id = ? OR restaurant_id IS NULL ORDER BY restaurant_id IS NULL, sort_order ASC, name ASC',
+  router.get('/api/partner/restaurants/:id/categories', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
+    await assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
+    const categories = await ctx.db.all(
+      'SELECT * FROM food_categories WHERE restaurant_id = ? OR restaurant_id IS NULL ORDER BY (restaurant_id IS NULL), sort_order ASC, name ASC',
       [ctx.params.id]
     );
     sendJson(ctx.res, 200, { categories });
   });
 
-  router.post('/api/partner/restaurants/:id/categories', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
+  router.post('/api/partner/restaurants/:id/categories', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
     const { body, db, params, user, res } = ctx;
-    assertOwnsRestaurant(db, params.id, user);
+    await assertOwnsRestaurant(db, params.id, user);
     const name = cleanString(body.name, { min: 2, max: 80, field: 'name' });
     const slug = `${slugify(name)}-${randomId().slice(0, 4)}`;
     const id = randomId();
-    db.run(
+    await db.run(
       `INSERT INTO food_categories (id, restaurant_id, name, slug, description, image_url, sort_order, is_active)
        VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
       [
@@ -498,14 +545,14 @@ export function registerRestaurantRoutes(router) {
         validateNumber(body.sortOrder ?? 0, { min: 0, max: 9999, integer: true }),
       ]
     );
-    sendJson(res, 201, { category: db.get('SELECT * FROM food_categories WHERE id = ?', [id]) });
+    sendJson(res, 201, { category: await db.get('SELECT * FROM food_categories WHERE id = ?', [id]) });
   });
 
   // Restaurant Food Items
-  router.get('/api/partner/restaurants/:id/items', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
-    assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
-    const items = ctx.db.all('SELECT * FROM food_items WHERE restaurant_id = ? ORDER BY sort_order ASC, name ASC', [ctx.params.id]);
-    const customizations = ctx.db.all(
+  router.get('/api/partner/restaurants/:id/items', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
+    await assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
+    const items = await ctx.db.all('SELECT * FROM food_items WHERE restaurant_id = ? ORDER BY sort_order ASC, name ASC', [ctx.params.id]);
+    const customizations = await ctx.db.all(
       `SELECT fc.* FROM food_customizations fc
        JOIN food_items fi ON fi.id = fc.food_item_id
        WHERE fi.restaurant_id = ?`,
@@ -516,11 +563,11 @@ export function registerRestaurantRoutes(router) {
     });
   });
 
-  router.post('/api/partner/restaurants/:id/items', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
+  router.post('/api/partner/restaurants/:id/items', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
     const { body, db, params, user, res } = ctx;
-    assertOwnsRestaurant(db, params.id, user);
+    await assertOwnsRestaurant(db, params.id, user);
     const categoryId = cleanString(body.categoryId, { min: 1, max: 100, field: 'categoryId' });
-    const category = db.get('SELECT id, restaurant_id FROM food_categories WHERE id = ?', [categoryId]);
+    const category = await db.get('SELECT id, restaurant_id FROM food_categories WHERE id = ?', [categoryId]);
     if (!category || (category.restaurant_id !== null && category.restaurant_id !== params.id)) {
       throw unprocessable('Invalid categoryId for this restaurant');
     }
@@ -537,8 +584,8 @@ export function registerRestaurantRoutes(router) {
       : validateEnum(body.halalStatus || 'pending_review', ['unverified', 'pending_review', 'verified', 'not_applicable', 'rejected'], 'halalStatus');
 
     const itemId = randomId();
-    db.transaction(() => {
-      db.run(
+    await db.transaction(async () => {
+      await db.run(
         `INSERT INTO food_items (
           id, restaurant_id, category_id, name, description, price, compare_at_price,
           image_url, is_veg, halal_status, halal_notes, spice_level, prep_time_min, calories,
@@ -563,7 +610,7 @@ export function registerRestaurantRoutes(router) {
 
       if (Array.isArray(body.customizations)) {
         for (const c of body.customizations.slice(0, 40)) {
-          db.run(
+          await db.run(
             `INSERT INTO food_customizations (id, food_item_id, group_name, option_name, price_delta, is_required, is_multi_select, is_available, sort_order)
              VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
             [
@@ -581,22 +628,22 @@ export function registerRestaurantRoutes(router) {
     });
 
     sendJson(res, 201, {
-      item: db.get('SELECT * FROM food_items WHERE id = ?', [itemId]),
-      customizations: db.all('SELECT * FROM food_customizations WHERE food_item_id = ?', [itemId]),
+      item: await db.get('SELECT * FROM food_items WHERE id = ?', [itemId]),
+      customizations: await db.all('SELECT * FROM food_customizations WHERE food_item_id = ?', [itemId]),
     });
   });
 
-  router.patch('/api/partner/restaurants/:id/items/:itemId', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
+  router.patch('/api/partner/restaurants/:id/items/:itemId', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
     const { body, db, params, user, res } = ctx;
-    assertOwnsRestaurant(db, params.id, user);
-    const item = db.get('SELECT * FROM food_items WHERE id = ? AND restaurant_id = ?', [params.itemId, params.id]);
+    await assertOwnsRestaurant(db, params.id, user);
+    const item = await db.get('SELECT * FROM food_items WHERE id = ? AND restaurant_id = ?', [params.itemId, params.id]);
     if (!item) throw notFound('Food item not found');
 
     if (user.role === 'restaurant_owner' && body.halalStatus === 'verified') {
       throw forbidden('Only administrators can mark a food item halal status as verified.');
     }
 
-    db.run(
+    await db.run(
       `UPDATE food_items
        SET name = ?, description = ?, price = ?, image_url = ?, is_veg = ?, halal_status = ?,
            is_available = ?, is_popular = ?, spice_level = ?, updated_at = ?
@@ -616,30 +663,30 @@ export function registerRestaurantRoutes(router) {
         params.id,
       ]
     );
-    sendJson(res, 200, { item: db.get('SELECT * FROM food_items WHERE id = ?', [params.itemId]) });
+    sendJson(res, 200, { item: await db.get('SELECT * FROM food_items WHERE id = ?', [params.itemId]) });
   });
 
-  router.delete('/api/partner/restaurants/:id/items/:itemId', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
-    assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
-    ctx.db.run('DELETE FROM food_items WHERE id = ? AND restaurant_id = ?', [ctx.params.itemId, ctx.params.id]);
+  router.delete('/api/partner/restaurants/:id/items/:itemId', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
+    await assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
+    await ctx.db.run('DELETE FROM food_items WHERE id = ? AND restaurant_id = ?', [ctx.params.itemId, ctx.params.id]);
     sendJson(ctx.res, 200, { deleted: true });
   });
 
   // Restaurant Promotions
-  router.get('/api/partner/restaurants/:id/promotions', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
-    assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
+  router.get('/api/partner/restaurants/:id/promotions', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
+    await assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
     sendJson(ctx.res, 200, {
-      promotions: ctx.db.all('SELECT * FROM restaurant_promotions WHERE restaurant_id = ? ORDER BY created_at DESC', [ctx.params.id]),
+      promotions: await ctx.db.all('SELECT * FROM restaurant_promotions WHERE restaurant_id = ? ORDER BY created_at DESC', [ctx.params.id]),
     });
   });
 
-  router.post('/api/partner/restaurants/:id/promotions', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
+  router.post('/api/partner/restaurants/:id/promotions', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
     const { body, db, params, user, res } = ctx;
-    assertOwnsRestaurant(db, params.id, user);
+    await assertOwnsRestaurant(db, params.id, user);
     const id = randomId();
     const discountType = validateEnum(body.discountType, ['percent', 'fixed'], 'discountType');
     const maxVal = discountType === 'percent' ? 90 : 10000;
-    db.run(
+    await db.run(
       `INSERT INTO restaurant_promotions (id, restaurant_id, title, description, discount_type, discount_value, min_order_amount, starts_at, ends_at, is_active)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
       [
@@ -653,32 +700,40 @@ export function registerRestaurantRoutes(router) {
         optionalString(body.endsAt, { max: 40 }),
       ]
     );
-    sendJson(res, 201, { promotion: db.get('SELECT * FROM restaurant_promotions WHERE id = ?', [id]) });
+    sendJson(res, 201, { promotion: await db.get('SELECT * FROM restaurant_promotions WHERE id = ?', [id]) });
   });
 
   // Restaurant Orders, Earnings & Sales Reports
-  router.get('/api/partner/restaurants/:id/orders', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
-    assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
+  router.get('/api/partner/restaurants/:id/orders', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
+    await assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
     const params = [ctx.params.id];
-    let sql = `SELECT o.*, u.full_name AS customer_name, u.phone AS customer_phone
-               FROM orders o JOIN users u ON u.id = o.customer_user_id
+    let sql = `SELECT o.*, u.full_name AS customer_name, u.phone AS customer_phone,
+                      du.full_name AS delivery_partner_name, du.phone AS delivery_partner_phone
+               FROM orders o
+               JOIN users u ON u.id = o.customer_user_id
+               LEFT JOIN delivery_partners dp ON dp.id = o.delivery_partner_id
+               LEFT JOIN users du ON du.id = dp.user_id
                WHERE o.restaurant_id = ?`;
     if (ctx.query.status) {
       sql += ' AND o.status = ?';
       params.push(ctx.query.status);
     }
     sql += ' ORDER BY o.created_at DESC LIMIT 100';
-    const orders = ctx.db.all(sql, params).map((o) => ({
-      ...o,
-      addressSnapshot: parseJsonSafe(o.address_snapshot_json, {}),
-      items: ctx.db.all('SELECT * FROM order_items WHERE order_id = ?', [o.id]),
-    }));
+    const rawOrders = await ctx.db.all(sql, params);
+    const orders = [];
+    for (const o of rawOrders) {
+      orders.push({
+        ...o,
+        addressSnapshot: parseJsonSafe(o.address_snapshot_json, {}),
+        items: await ctx.db.all('SELECT * FROM order_items WHERE order_id = ?', [o.id]),
+      });
+    }
     sendJson(ctx.res, 200, { orders });
   });
 
-  router.get('/api/partner/restaurants/:id/earnings', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
-    assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
-    const summary = ctx.db.get(
+  router.get('/api/partner/restaurants/:id/earnings', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
+    await assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
+    const summary = await ctx.db.get(
       `SELECT COUNT(*) AS orders_count,
               COALESCE(SUM(gross_amount), 0) AS gross_total,
               COALESCE(SUM(commission_amount), 0) AS commission_total,
@@ -689,7 +744,7 @@ export function registerRestaurantRoutes(router) {
        WHERE restaurant_id = ? AND payout_status != 'reversed'`,
       [ctx.params.id]
     );
-    const ledger = ctx.db.all(
+    const ledger = await ctx.db.all(
       `SELECT re.*, o.order_number, o.delivered_at
        FROM restaurant_earnings re
        JOIN orders o ON o.id = re.order_id
@@ -700,13 +755,28 @@ export function registerRestaurantRoutes(router) {
     sendJson(ctx.res, 200, { summary, ledger });
   });
 
-  router.get('/api/partner/restaurants/:id/reports', requireRoles('restaurant_owner', 'admin', 'super_admin'), (ctx) => {
-    assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
-    const byStatus = ctx.db.all(
+  router.get('/api/partner/restaurants/:id/reports', requireRoles('restaurant_owner', 'admin', 'super_admin'), async (ctx) => {
+    await assertOwnsRestaurant(ctx.db, ctx.params.id, ctx.user);
+    const now = new Date();
+    const startOfToday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+    const startOfWeek = new Date(now.getTime() - 7 * 86_400_000).toISOString();
+    const startOfMonth = new Date(now.getTime() - 30 * 86_400_000).toISOString();
+
+    const periods = await ctx.db.get(
+      `SELECT COUNT(CASE WHEN created_at >= ? THEN 1 END) AS today_orders,
+              COALESCE(SUM(CASE WHEN created_at >= ? AND status NOT IN ('cancelled', 'refunded') THEN total_amount ELSE 0 END), 0) AS today_sales,
+              COUNT(CASE WHEN created_at >= ? THEN 1 END) AS weekly_orders,
+              COALESCE(SUM(CASE WHEN created_at >= ? AND status NOT IN ('cancelled', 'refunded') THEN total_amount ELSE 0 END), 0) AS weekly_sales,
+              COUNT(CASE WHEN created_at >= ? THEN 1 END) AS monthly_orders,
+              COALESCE(SUM(CASE WHEN created_at >= ? AND status NOT IN ('cancelled', 'refunded') THEN total_amount ELSE 0 END), 0) AS monthly_sales
+       FROM orders WHERE restaurant_id = ?`,
+      [startOfToday, startOfToday, startOfWeek, startOfWeek, startOfMonth, startOfMonth, ctx.params.id]
+    );
+    const byStatus = await ctx.db.all(
       'SELECT status, COUNT(*) AS count, COALESCE(SUM(total_amount), 0) AS total_amount FROM orders WHERE restaurant_id = ? GROUP BY status',
       [ctx.params.id]
     );
-    const topItems = ctx.db.all(
+    const topItems = await ctx.db.all(
       `SELECT oi.item_name, SUM(oi.quantity) AS units_sold, COALESCE(SUM(oi.line_total), 0) AS revenue
        FROM order_items oi
        JOIN orders o ON o.id = oi.order_id
@@ -715,28 +785,28 @@ export function registerRestaurantRoutes(router) {
        ORDER BY units_sold DESC LIMIT 10`,
       [ctx.params.id]
     );
-    const dailySales = ctx.db.all(
-      `SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS revenue
+    const dailySales = await ctx.db.all(
+      `SELECT substr(CAST(created_at AS TEXT), 1, 10) AS day, COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS revenue
        FROM orders
        WHERE restaurant_id = ? AND status NOT IN ('cancelled', 'refunded')
        GROUP BY day
        ORDER BY day DESC LIMIT 30`,
       [ctx.params.id]
     );
-    sendJson(ctx.res, 200, { byStatus, topItems, dailySales });
+    sendJson(ctx.res, 200, { periods, byStatus, topItems, dailySales });
   });
 
-  // Guard helper check for bad route params
-  router.get('/api/categories', (ctx) => {
-    const categories = ctx.db.all(
+  // Public global categories
+  router.get('/api/categories', async (ctx) => {
+    const categories = await ctx.db.all(
       'SELECT id, name, slug, description, image_url FROM food_categories WHERE restaurant_id IS NULL AND is_active = 1 ORDER BY sort_order ASC, name ASC'
     );
     sendJson(ctx.res, 200, { categories });
   });
 }
 
-export function assertRestaurantOrderable(db, restaurantId) {
-  const rest = db.get('SELECT * FROM restaurants WHERE id = ?', [restaurantId]);
+export async function assertRestaurantOrderable(db, restaurantId) {
+  const rest = await db.get('SELECT * FROM restaurants WHERE id = ?', [restaurantId]);
   if (!rest || !rest.is_active) throw notFound('Restaurant not found');
   if (rest.approval_status !== 'approved') {
     throw badRequest('Restaurant is not approved for ordering yet', 'RESTAURANT_NOT_APPROVED');

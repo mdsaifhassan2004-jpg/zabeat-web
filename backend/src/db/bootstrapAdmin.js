@@ -16,31 +16,33 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const fullName = cleanString(process.env.ADMIN_FULL_NAME || 'Zabeat Super Admin', { min: 2, max: 120, field: 'ADMIN_FULL_NAME' });
 
   const config = loadConfig();
-  const db = openDatabase(config);
-  runMigrations(db);
-  seedSystemData(db, config);
+  const db = await openDatabase(config);
+  try {
+    await runMigrations(db);
+    await seedSystemData(db, config);
 
-  const existing = db.get('SELECT id, email FROM users WHERE email = ?', [email]);
-  if (existing) {
-    console.log(`Admin account already exists for ${email} (${existing.id}).`);
-    db.close();
-    process.exit(0);
+    const existing = await db.get('SELECT id, email FROM users WHERE email = ?', [email]);
+    if (existing) {
+      console.log(`Admin account already exists for ${email} (${existing.id}).`);
+      return;
+    }
+
+    const userId = randomId();
+    const now = new Date().toISOString();
+    await db.run(
+      `INSERT INTO users (id, full_name, email, phone, password_hash, role_id, is_active, email_verified_at)
+       VALUES (?, ?, ?, ?, ?, 'role_super_admin', 1, ?)`,
+      [userId, fullName, email, phone, hashPassword(password, config.scryptCost), now]
+    );
+
+    await db.run(
+      `INSERT INTO admin_audit_logs (id, actor_user_id, actor_role, action, target_type, target_id, metadata_json)
+       VALUES (?, ?, 'system', 'bootstrap.super_admin_created', 'user', ?, ?)`,
+      [randomId(), userId, userId, JSON.stringify({ email })]
+    );
+
+    console.log(`Created Super Admin account: ${email} (${userId}).`);
+  } finally {
+    await db.close();
   }
-
-  const userId = randomId();
-  const now = new Date().toISOString();
-  db.run(
-    `INSERT INTO users (id, full_name, email, phone, password_hash, role_id, is_active, email_verified_at)
-     VALUES (?, ?, ?, ?, ?, 'role_super_admin', 1, ?)`,
-    [userId, fullName, email, phone, hashPassword(password, config.scryptCost), now]
-  );
-
-  db.run(
-    `INSERT INTO admin_audit_logs (id, actor_user_id, actor_role, action, target_type, target_id, metadata_json)
-     VALUES (?, ?, 'system', 'bootstrap.super_admin_created', 'user', ?, ?)`,
-    [randomId(), userId, userId, JSON.stringify({ email })]
-  );
-
-  console.log(`Created Super Admin account: ${email} (${userId}).`);
-  db.close();
 }

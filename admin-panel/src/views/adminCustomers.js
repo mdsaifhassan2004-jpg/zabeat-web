@@ -32,6 +32,20 @@ export async function renderAdminCustomers(container) {
                   const detail = await apiRequest(`/api/admin/customers/${c.id}`);
                   openModal(`Customer: ${detail.customer.full_name}`, el('div', {}, [
                     el('p', { text: `Email: ${detail.customer.email || '—'} | Phone: ${detail.customer.phone || '—'}` }),
+                    el('h4', { text: 'Saved Delivery Addresses' }),
+                    dataTable(
+                      ['Label', 'Recipient', 'Address', 'City', 'State', 'Postal Code', 'Default'],
+                      (detail.addresses || []).map((a) => [
+                        a.label,
+                        a.recipient_name || '—',
+                        [a.line1, a.line2, a.landmark].filter(Boolean).join(', '),
+                        a.city,
+                        a.state,
+                        a.postal_code,
+                        a.is_default ? statusBadge('active') : '—',
+                      ]),
+                      'No delivery addresses saved by this customer.'
+                    ),
                     el('h4', { text: 'Order History' }),
                     dataTable(
                       ['Order #', 'Restaurant', 'Status', 'Total', 'Date'],

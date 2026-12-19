@@ -5,7 +5,7 @@ import { createTestHarness, TINY_PDF_BASE64 } from './helpers.js';
 test('restaurants: halal verification is never auto-claimed and requires admin approval', async () => {
   const h = await createTestHarness();
   try {
-    const adminCreds = h.createAdminAccount();
+    const adminCreds = await h.createAdminAccount();
     const adminToken = await h.loginToken(adminCreds.email, adminCreds.password);
     const owner = await h.registerAndToken({
       fullName: 'Tariq Owner',
@@ -121,6 +121,25 @@ test('restaurants: halal verification is never auto-claimed and requires admin a
 
     const detail = await h.req('GET', `/api/restaurants/${restId}`);
     assert.equal(detail.data.menu[0].items[0].halalStatus, 'verified');
+
+    // Profile update, reports periods, item delete & unauthorized owner isolation
+    const profPatch = await h.req('PATCH', `/api/partner/restaurants/${restId}`, {
+      token: owner.token,
+      body: { description: 'Updated authentic grill', openingHours: { schedule: '10 AM - 11 PM' } },
+    });
+    assert.equal(profPatch.status, 200);
+    assert.equal(profPatch.data.restaurant.description, 'Updated authentic grill');
+
+    const reports = await h.req('GET', `/api/partner/restaurants/${restId}/reports`, { token: owner.token });
+    assert.equal(reports.status, 200);
+    assert.ok(reports.data.periods && 'today_orders' in reports.data.periods);
+
+    const delItem = await h.req('DELETE', `/api/partner/restaurants/${restId}/items/${item.data.item.id}`, { token: owner.token });
+    assert.equal(delItem.status, 200);
+
+    const otherOwner = await h.registerAndToken({ fullName: 'Other Owner', email: 'other@kitchen.test', role: 'restaurant_owner' });
+    const unauthReports = await h.req('GET', `/api/partner/restaurants/${restId}/reports`, { token: otherOwner.token });
+    assert.equal(unauthReports.status, 403);
   } finally {
     await h.close();
   }

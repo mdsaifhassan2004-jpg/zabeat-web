@@ -5,7 +5,7 @@ import { createTestHarness } from './helpers.js';
 test('delivery: onboarding, approval, assignment, GPS ping, OTP-verified delivery, earnings & review', async () => {
   const h = await createTestHarness();
   try {
-    const adminCreds = h.createAdminAccount();
+    const adminCreds = await h.createAdminAccount();
     const adminToken = await h.loginToken(adminCreds.email, adminCreds.password);
     const owner = await h.registerAndToken({ fullName: 'Owner', email: 'rest@test.io', role: 'restaurant_owner' });
     const rider = await h.registerAndToken({ fullName: 'Yusuf Rider', email: 'rider@test.io', role: 'delivery_partner' });
@@ -102,6 +102,15 @@ test('delivery: onboarding, approval, assignment, GPS ping, OTP-verified deliver
     const riderEarn = await h.req('GET', '/api/delivery/earnings', { token: rider.token });
     assert.equal(riderEarn.data.summary.deliveries_count, 1);
     assert.ok(riderEarn.data.summary.total_earnings > 0);
+    assert.equal(riderEarn.data.summary.today_earnings, riderEarn.data.summary.total_earnings);
+    assert.equal(riderEarn.data.summary.weekly_earnings, riderEarn.data.summary.total_earnings);
+
+    // Location updates rejected once order is delivered
+    const postDeliveryGps = await h.req('POST', `/api/delivery/orders/${orderId}/location`, {
+      token: rider.token,
+      body: { latitude: 12.976, longitude: 77.602 },
+    });
+    assert.equal(postDeliveryGps.status, 409);
 
     // Customer leaves review
     const review = await h.req('POST', `/api/orders/${orderId}/review`, {

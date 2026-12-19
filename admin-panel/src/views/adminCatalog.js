@@ -69,9 +69,11 @@ export async function renderAdminCatalog(container) {
                   className: 'btn btn-primary btn-sm',
                   text: 'Verify Halal',
                   onClick: async () => {
-                    await apiRequest(`/api/admin/food-items/${i.id}`, { method: 'PATCH', body: { halalStatus: 'verified' } });
-                    toast(`${i.name} marked halal verified.`);
-                    reload();
+                    try {
+                      await apiRequest(`/api/admin/food-items/${i.id}`, { method: 'PATCH', body: { halalStatus: 'verified' } });
+                      toast(`${i.name} marked halal verified.`);
+                      reload();
+                    } catch (err) { toast(err.message, 'error'); }
                   },
                 })
               : null,
@@ -79,8 +81,10 @@ export async function renderAdminCatalog(container) {
               className: 'btn btn-secondary btn-sm',
               text: i.is_available ? 'Mark Unavail.' : 'Enable',
               onClick: async () => {
-                await apiRequest(`/api/admin/food-items/${i.id}`, { method: 'PATCH', body: { isAvailable: !i.is_available } });
-                reload();
+                try {
+                  await apiRequest(`/api/admin/food-items/${i.id}`, { method: 'PATCH', body: { isAvailable: !i.is_available } });
+                  reload();
+                } catch (err) { toast(err.message, 'error'); }
               },
             }),
           ]),

@@ -7,7 +7,7 @@ import 'src/state/app_state.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(ZabeatApp(appState: ZabeatAppState()));
+  runApp(ZabeatApp(appState: ZabeatAppState()..restoreSession()));
 }
 
 class ZabeatApp extends StatelessWidget {
@@ -23,9 +23,22 @@ class ZabeatApp extends StatelessWidget {
           title: 'Zabeat',
           debugShowCheckedModeBanner: false,
           theme: buildZabeatTheme(),
-          home: appState.isAuthenticated
-              ? MainShell(appState: appState)
-              : AuthScreen(appState: appState),
+          home: appState.initializing
+              ? const Scaffold(
+                  body: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        CircularProgressIndicator(),
+                        SizedBox(height: 12),
+                        Text('Restoring Zabeat session...'),
+                      ],
+                    ),
+                  ),
+                )
+              : appState.isAuthenticated
+                  ? MainShell(appState: appState)
+                  : AuthScreen(appState: appState),
         );
       },
     );

@@ -106,6 +106,8 @@ export function loadConfig(overrides = {}) {
     dbClient: (env.DB_CLIENT || 'sqlite').toLowerCase(),
     sqlitePath,
     databaseUrl: env.DATABASE_URL || '',
+    dbSsl: env.DB_SSL === undefined || env.DB_SSL === '' ? null : toBool(env.DB_SSL, true),
+    dbPoolMax: toInt(env.DB_POOL_MAX, 10),
     storageProvider: (env.STORAGE_PROVIDER || 'local').toLowerCase(),
     uploadDir,
     maxUploadSizeBytes: toInt(env.MAX_UPLOAD_SIZE_MB, 5) * 1024 * 1024,

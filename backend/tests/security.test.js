@@ -5,7 +5,7 @@ import { createTestHarness, TINY_PDF_BASE64 } from './helpers.js';
 test('security: RBAC isolation, SQLi resilience, upload magic-bytes, private doc ACL & traversal defense', async () => {
   const h = await createTestHarness();
   try {
-    const adminCreds = h.createAdminAccount();
+    const adminCreds = await h.createAdminAccount();
     const adminToken = await h.loginToken(adminCreds.email, adminCreds.password);
     const alice = await h.registerAndToken({ fullName: 'Alice', email: 'alice@test.io', role: 'customer' });
     const bob = await h.registerAndToken({ fullName: 'Bob', email: 'bob@test.io', role: 'customer' });

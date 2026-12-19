@@ -5,18 +5,38 @@ build/
 .packages
 .flutter-plugins
 .flutter-plugins-dependencies
+.venv/
+__pycache__/
+*.pyc
 
 # Environment & secrets
 .env
 .env.*
+backend/.env
 !.env.example
+!backend/.env.example
 
-# Local databases & uploads
+# Android & iOS signing / generated build files
+key.properties
+android/key.properties
+customer_app/android/key.properties
+customer_app/android/local.properties
+customer_app/android/.gradle/
+*.jks
+*.keystore
+*.p12
+*.pem
+*firebase-adminsdk*.json
+*service-account*.json
+
+# Local databases, uploads & backups
 *.db
 *.db-shm
 *.db-wal
 *.sqlite
 *.sqlite3
+*.bak
+*.backup
 backend/data/
 backend/uploads/
 

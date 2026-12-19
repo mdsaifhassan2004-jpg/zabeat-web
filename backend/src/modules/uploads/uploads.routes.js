@@ -16,7 +16,7 @@ const UPLOAD_PURPOSES = [
 
 export function registerUploadRoutes(router) {
   // POST /api/uploads — authenticated base64 JSON upload with MIME + magic-byte inspection
-  router.post('/api/uploads', requireAuth, (ctx) => {
+  router.post('/api/uploads', requireAuth, async (ctx) => {
     const { body, db, providers, user, res } = ctx;
     const purpose = validateEnum(body.purpose, UPLOAD_PURPOSES, 'purpose');
     const mimeType = cleanString(body.mimeType, { min: 5, max: 80, field: 'mimeType' });
@@ -34,7 +34,7 @@ export function registerUploadRoutes(router) {
     const saved = providers.storage.validateAndSave({ buffer, mimeType, originalName, purpose });
     const fileId = randomId();
 
-    db.run(
+    await db.run(
       `INSERT INTO uploaded_files (id, owner_user_id, visibility, purpose, original_name, storage_key, mime_type, size_bytes, sha256)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [fileId, user.id, saved.visibility, purpose, saved.originalName, saved.storageKey, saved.mimeType, saved.sizeBytes, saved.sha256]
@@ -53,9 +53,9 @@ export function registerUploadRoutes(router) {
   });
 
   // GET /api/uploads/public/:storageKey — serve public images safely
-  router.get('/api/uploads/public/:storageKey', (ctx) => {
+  router.get('/api/uploads/public/:storageKey', async (ctx) => {
     const { db, providers, params, res } = ctx;
-    const row = db.get(
+    const row = await db.get(
       "SELECT storage_key, mime_type, visibility FROM uploaded_files WHERE storage_key = ? AND visibility = 'public'",
       [params.storageKey]
     );
@@ -72,9 +72,9 @@ export function registerUploadRoutes(router) {
   });
 
   // GET /api/uploads/private/:id — authorized KYC/halal verification document serving
-  router.get('/api/uploads/private/:id', requireAuth, (ctx) => {
+  router.get('/api/uploads/private/:id', requireAuth, async (ctx) => {
     const { db, providers, params, user, res } = ctx;
-    const row = db.get('SELECT * FROM uploaded_files WHERE id = ?', [params.id]);
+    const row = await db.get('SELECT * FROM uploaded_files WHERE id = ?', [params.id]);
     if (!row) throw notFound('Document not found');
 
     const isAdmin =

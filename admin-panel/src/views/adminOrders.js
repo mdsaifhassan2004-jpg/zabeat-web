@@ -8,6 +8,19 @@ const ALL_STATUSES = [
   'delivered', 'cancelled', 'refunded',
 ];
 
+const NEXT_TRANSITIONS = {
+  pending: ['confirmed', 'cancelled'],
+  confirmed: ['preparing', 'cancelled'],
+  preparing: ['ready_for_pickup', 'cancelled'],
+  ready_for_pickup: ['assigned_to_delivery_partner', 'cancelled'],
+  assigned_to_delivery_partner: ['picked_up', 'ready_for_pickup', 'cancelled'],
+  picked_up: ['out_for_delivery', 'delivered', 'cancelled'],
+  out_for_delivery: ['delivered', 'cancelled'],
+  delivered: ['refunded'],
+  cancelled: ['refunded'],
+  refunded: [],
+};
+
 export async function renderAdminOrders(container) {
   let statusFilter = '';
   let search = '';
@@ -16,8 +29,14 @@ export async function renderAdminOrders(container) {
   const openManageModal = async (orderSummary, reload) => {
     try {
       const { order } = await apiRequest(`/api/orders/${orderSummary.id}`);
-      const statusSel = el('select', {}, ALL_STATUSES.map((s) => el('option', { value: s, text: s.replace(/_/g, ' ') })));
-      statusSel.value = order.status;
+      const validNext = NEXT_TRANSITIONS[order.status] || [];
+      const statusSel = el(
+        'select',
+        { disabled: validNext.length === 0 },
+        validNext.length > 0
+          ? validNext.map((s) => el('option', { value: s, text: s.replace(/_/g, ' ') }))
+          : [el('option', { value: '', text: 'No further transitions' })]
+      );
       const noteIn = el('input', { type: 'text', placeholder: 'Admin status note' });
       const refAmt = el('input', { type: 'number', step: '0.01', max: String(order.total_amount), placeholder: `Full (${order.total_amount})` });
       const refReason = el('input', { type: 'text', placeholder: 'Refund reason' });
@@ -39,6 +58,7 @@ export async function renderAdminOrders(container) {
         el('button', {
           className: 'btn btn-primary btn-sm',
           text: 'Apply Status Transition',
+          disabled: validNext.length === 0,
           onClick: async () => {
             try {
               await apiRequest(`/api/admin/orders/${order.id}/status`, {

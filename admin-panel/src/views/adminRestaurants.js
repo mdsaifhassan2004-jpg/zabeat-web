@@ -74,9 +74,12 @@ export async function renderAdminRestaurants(container) {
                 className: 'btn btn-primary btn-sm',
                 text: 'Approve',
                 onClick: async () => {
-                  await apiRequest(`/api/admin/restaurant-documents/${d.id}`, { method: 'PATCH', body: { reviewStatus: 'approved' } });
-                  toast('Document approved.');
-                  reload();
+                  try {
+                    await apiRequest(`/api/admin/restaurant-documents/${d.id}`, { method: 'PATCH', body: { reviewStatus: 'approved' } });
+                    toast('Document approved.');
+                    await reload();
+                    await openDetailsModal(r, reload);
+                  } catch (err) { toast(err.message, 'error'); }
                 },
               }),
             ]),
@@ -119,18 +122,22 @@ export async function renderAdminRestaurants(container) {
                   className: 'btn btn-primary btn-sm',
                   text: 'Approve',
                   onClick: async () => {
-                    await apiRequest(`/api/admin/restaurants/${r.id}/approval`, { method: 'POST', body: { decision: 'approved' } });
-                    toast(`${r.name} approved.`);
-                    load();
+                    try {
+                      await apiRequest(`/api/admin/restaurants/${r.id}/approval`, { method: 'POST', body: { decision: 'approved' } });
+                      toast(`${r.name} approved.`);
+                      load();
+                    } catch (err) { toast(err.message, 'error'); }
                   },
                 })
               : el('button', {
                   className: 'btn btn-danger btn-sm',
                   text: 'Suspend',
                   onClick: async () => {
-                    await apiRequest(`/api/admin/restaurants/${r.id}/approval`, { method: 'POST', body: { decision: 'suspended', reason: 'Suspended by admin' } });
-                    toast(`${r.name} suspended.`);
-                    load();
+                    try {
+                      await apiRequest(`/api/admin/restaurants/${r.id}/approval`, { method: 'POST', body: { decision: 'suspended', reason: 'Suspended by admin' } });
+                      toast(`${r.name} suspended.`);
+                      load();
+                    } catch (err) { toast(err.message, 'error'); }
                   },
                 }),
           ]),

@@ -1,6 +1,6 @@
 import { randomId, roundMoney } from '../../utils/crypto.js';
-import { badRequest, notFound, unauthorized, forbidden } from '../../utils/errors.js';
-import { cleanString, validateNumber } from '../../utils/validator.js';
+import { badRequest, notFound, unauthorized, forbidden, conflict } from '../../utils/errors.js';
+import { cleanString, validateNumber, validateEnum } from '../../utils/validator.js';
 import { sendJson } from '../../utils/http.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { notifyUser } from '../../services/notificationService.js';
@@ -9,45 +9,154 @@ import { recordAudit } from '../../services/auditService.js';
 
 export function registerPaymentRoutes(router) {
   // GET /api/payments/order/:orderId
-  router.get('/api/payments/order/:orderId', requireAuth, (ctx) => {
+  router.get('/api/payments/order/:orderId', requireAuth, async (ctx) => {
     const { db, params, user, res } = ctx;
-    const order = db.get('SELECT id, customer_user_id, restaurant_id, payment_status, payment_method, total_amount FROM orders WHERE id = ?', [params.orderId]);
+    const order = await db.get('SELECT id, customer_user_id, restaurant_id, payment_status, payment_method, total_amount FROM orders WHERE id = ?', [params.orderId]);
     if (!order) throw notFound('Order not found');
     const isAdmin = user.role === 'admin' || user.role === 'super_admin';
     if (!isAdmin && order.customer_user_id !== user.id) {
       throw forbidden('Not authorized to view these payments');
     }
-    const payments = db.all('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC', [order.id]);
-    const refunds = db.all('SELECT * FROM refunds WHERE order_id = ? ORDER BY created_at DESC', [order.id]);
+    const payments = await db.all('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC', [order.id]);
+    const refunds = await db.all('SELECT * FROM refunds WHERE order_id = ? ORDER BY created_at DESC', [order.id]);
     sendJson(res, 200, { order, payments, refunds });
   });
 
   // POST /api/payments/verify — never blindly trusts client success flag!
   router.post('/api/payments/verify', requireAuth, async (ctx) => {
-    const { body, db, providers, user, res } = ctx;
+    const { body, db, providers, req, user, res } = ctx;
     const orderId = cleanString(body.orderId, { min: 1, max: 100, field: 'orderId' });
-    const payment = db.get('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1', [orderId]);
+    const payment = await db.get('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1', [orderId]);
     if (!payment) throw notFound('Payment record not found');
     if (payment.customer_user_id !== user.id && user.role !== 'admin' && user.role !== 'super_admin') {
       throw forbidden('Not authorized');
     }
 
     if (payment.status === 'succeeded') {
-      sendJson(res, 200, { verified: true, status: 'succeeded', payment });
+      sendJson(res, 200, { verified: true, status: 'succeeded', deduplicated: true, payment });
       return;
     }
 
+    const providerOrderId = body.providerOrderId || payment.provider_order_id;
+    const providerPaymentId = body.providerPaymentId || payment.provider_payment_id;
+    const signature = body.signature || body.razorpaySignature || null;
+
+    if (providerOrderId !== payment.provider_order_id) {
+      throw badRequest('Payment order reference mismatch', 'PAYMENT_ORDER_MISMATCH');
+    }
+
     const result = await providers.payment.verifyPaymentServerSide({
-      providerOrderId: body.providerOrderId || payment.provider_order_id,
-      providerPaymentId: body.providerPaymentId || payment.provider_payment_id,
+      providerOrderId,
+      providerPaymentId,
+      signature,
+      expectedAmount: payment.amount,
+      expectedCurrency: payment.currency,
     });
+
+    if (result.verified) {
+      const now = new Date().toISOString();
+      await db.transaction(async () => {
+        await db.run(
+          `UPDATE payments
+           SET status = 'succeeded', provider_payment_id = ?, verified_server_side = 1, paid_at = ?, updated_at = ?
+           WHERE id = ?`,
+          [providerPaymentId, now, now, payment.id]
+        );
+        await db.run("UPDATE orders SET payment_status = 'paid', updated_at = ? WHERE id = ?", [now, payment.order_id]);
+        await recordAudit(db, { req, user }, {
+          action: 'payment.verified_server_side',
+          targetType: 'payment',
+          targetId: payment.id,
+          metadata: { orderId: payment.order_id, provider: payment.provider },
+        });
+      });
+      const updated = await db.get('SELECT * FROM payments WHERE id = ?', [payment.id]);
+      sendJson(res, 200, { verified: true, status: 'succeeded', payment: updated });
+      return;
+    }
 
     // Never mark paid merely because the mobile client claimed success.
     sendJson(res, 200, {
-      verified: Boolean(result.verified),
+      verified: false,
       status: payment.status,
-      reason: result.reason || 'Awaiting verified server webhook',
+      reason: result.reason || 'Awaiting verified server confirmation',
     });
+  });
+
+  // POST /api/payments/retry — create a fresh payment intent for a pending/failed order
+  router.post('/api/payments/retry', requireAuth, async (ctx) => {
+    const { body, db, providers, user, res } = ctx;
+    const orderId = cleanString(body.orderId, { min: 1, max: 100, field: 'orderId' });
+    const order = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
+    if (!order) throw notFound('Order not found');
+    if (order.customer_user_id !== user.id) throw forbidden('Not authorized');
+    if (order.status === 'cancelled') throw badRequest('Cannot pay for a cancelled order', 'ORDER_CANCELLED');
+    if (order.payment_status === 'paid') throw conflict('Order is already paid', 'ALREADY_PAID');
+
+    const method = body.paymentMethod
+      ? validateEnum(body.paymentMethod, ['upi', 'online', 'card'], 'paymentMethod')
+      : (order.payment_method === 'cod' ? 'upi' : order.payment_method);
+
+    const intent = await providers.payment.createPaymentIntent({
+      orderId: order.id,
+      orderNumber: order.order_number,
+      amount: order.total_amount,
+      method,
+      customer: user,
+    });
+
+    const paymentId = randomId();
+    const now = new Date().toISOString();
+    await db.transaction(async () => {
+      await db.run(
+        `INSERT INTO payments (
+          id, order_id, customer_user_id, provider, method, amount, currency,
+          status, provider_order_id, idempotency_key, verified_server_side
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        [
+          paymentId, order.id, user.id, intent.provider, method,
+          order.total_amount, order.currency, intent.status, intent.providerOrderId,
+          `retry_${paymentId}`,
+        ]
+      );
+      await db.run(
+        "UPDATE orders SET payment_method = ?, payment_status = 'pending', updated_at = ? WHERE id = ?",
+        [method, now, order.id]
+      );
+    });
+
+    sendJson(res, 201, {
+      payment: {
+        id: paymentId,
+        provider: intent.provider,
+        providerOrderId: intent.providerOrderId,
+        status: intent.status,
+        clientPayload: intent.clientPayload,
+      },
+    });
+  });
+
+  // POST /api/payments/cancel — record customer cancellation of an unpaid pending attempt
+  router.post('/api/payments/cancel', requireAuth, async (ctx) => {
+    const { body, db, user, res } = ctx;
+    const orderId = cleanString(body.orderId, { min: 1, max: 100, field: 'orderId' });
+    const reason = cleanString(body.reason || 'Cancelled by customer', { max: 300 });
+    const payment = await db.get('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1', [orderId]);
+    if (!payment) throw notFound('Payment record not found');
+    if (payment.customer_user_id !== user.id) throw forbidden('Not authorized');
+    if (payment.status === 'succeeded') throw conflict('Payment already succeeded', 'ALREADY_PAID');
+
+    const now = new Date().toISOString();
+    if (payment.status === 'pending' || payment.status === 'initiated') {
+      await db.transaction(async () => {
+        await db.run(
+          "UPDATE payments SET status = 'failed', failure_reason = ?, updated_at = ? WHERE id = ?",
+          [reason, now, payment.id]
+        );
+        await db.run("UPDATE orders SET payment_status = 'failed', updated_at = ? WHERE id = ?", [now, payment.order_id]);
+      });
+    }
+    sendJson(res, 200, { cancelled: true, status: 'failed', reason });
   });
 
   // POST /api/payments/webhook — server-to-server signed webhook with raw-body HMAC verification
@@ -60,46 +169,63 @@ export function registerPaymentRoutes(router) {
     }
 
     const eventType = cleanString(body.event || body.type || '', { min: 2, max: 80, field: 'event' });
-    const providerOrderId = cleanString(body.providerOrderId || '', { min: 1, max: 160, field: 'providerOrderId' });
-    const providerPaymentId = cleanString(body.providerPaymentId || '', { min: 1, max: 160, field: 'providerPaymentId' });
-    const reportedAmount = body.amount !== undefined ? roundMoney(validateNumber(body.amount, { min: 0, max: 1000000 })) : null;
+    const rpEntity = body.payload?.payment?.entity;
+    const rpRefund = body.payload?.refund?.entity;
+    const providerOrderId = cleanString(
+      body.providerOrderId || rpEntity?.order_id || '',
+      { min: 1, max: 160, field: 'providerOrderId' }
+    );
+    const providerPaymentId = cleanString(
+      body.providerPaymentId || rpEntity?.id || rpRefund?.payment_id || '',
+      { min: 1, max: 160, field: 'providerPaymentId' }
+    );
+    const reportedAmount = body.amount !== undefined
+      ? roundMoney(validateNumber(body.amount, { min: 0, max: 1000000 }))
+      : (rpEntity?.amount !== undefined ? roundMoney(Number(rpEntity.amount) / 100) : null);
 
-    const payment = db.get('SELECT * FROM payments WHERE provider_order_id = ?', [providerOrderId]);
+    const payment = await db.get(
+      'SELECT * FROM payments WHERE provider_order_id = ? OR provider_payment_id = ?',
+      [providerOrderId, providerPaymentId]
+    );
     if (!payment) throw notFound('Payment intent not found for providerOrderId');
 
+    const isSuccessEvent = eventType === 'payment.succeeded' || eventType === 'payment.captured';
+    const isFailureEvent = eventType === 'payment.failed';
+    const isRefundEvent = eventType === 'refund.processed';
+
     // Idempotent duplicate webhook guard
-    if (payment.provider_payment_id === providerPaymentId && payment.status === 'succeeded' && eventType === 'payment.succeeded') {
+    if (payment.provider_payment_id === providerPaymentId && payment.status === 'succeeded' && isSuccessEvent) {
       sendJson(res, 200, { received: true, deduplicated: true });
       return;
     }
 
     const now = new Date().toISOString();
-    if (eventType === 'payment.succeeded') {
+    if (isSuccessEvent) {
       if (reportedAmount !== null && Math.abs(reportedAmount - Number(payment.amount)) > 0.01) {
         throw badRequest('Webhook payment amount does not match order amount', 'AMOUNT_MISMATCH');
       }
 
-      db.transaction(() => {
-        db.run(
+      await db.transaction(async () => {
+        await db.run(
           `UPDATE payments
            SET status = 'succeeded', provider_payment_id = ?, verified_server_side = 1, paid_at = ?,
                raw_meta_json = ?, updated_at = ?
            WHERE id = ?`,
           [providerPaymentId, now, JSON.stringify({ event: eventType }), now, payment.id]
         );
-        db.run(
+        await db.run(
           "UPDATE orders SET payment_status = 'paid', updated_at = ? WHERE id = ?",
           [now, payment.order_id]
         );
-        recordAudit(db, { req, user: { id: null, role: 'payment_webhook' } }, {
+        await recordAudit(db, { req, user: { id: null, role: 'payment_webhook' } }, {
           action: 'payment.webhook_succeeded',
           targetType: 'payment',
           targetId: payment.id,
-          metadata: { orderId: payment.order_id, providerPaymentId },
+          metadata: { orderId: payment.order_id, event: eventType },
         });
       });
 
-      const order = db.get('SELECT id, order_number, customer_user_id FROM orders WHERE id = ?', [payment.order_id]);
+      const order = await db.get('SELECT id, order_number, customer_user_id FROM orders WHERE id = ?', [payment.order_id]);
       if (order) {
         await notifyUser(db, providers, {
           userId: order.customer_user_id,
@@ -114,16 +240,31 @@ export function registerPaymentRoutes(router) {
       return;
     }
 
-    if (eventType === 'payment.failed') {
-      const reason = cleanString(body.reason || 'Payment failed', { max: 300 });
-      db.transaction(() => {
-        db.run(
+    if (isFailureEvent) {
+      const reason = cleanString(body.reason || rpEntity?.error_description || 'Payment failed', { max: 300 });
+      await db.transaction(async () => {
+        await db.run(
           `UPDATE payments SET status = 'failed', failure_reason = ?, provider_payment_id = ?, updated_at = ? WHERE id = ?`,
           [reason, providerPaymentId, now, payment.id]
         );
-        db.run("UPDATE orders SET payment_status = 'failed', updated_at = ? WHERE id = ?", [now, payment.order_id]);
+        await db.run("UPDATE orders SET payment_status = 'failed', updated_at = ? WHERE id = ?", [now, payment.order_id]);
       });
       sendJson(res, 200, { received: true, status: 'failed' });
+      return;
+    }
+
+    if (isRefundEvent) {
+      await db.transaction(async () => {
+        await db.run("UPDATE payments SET status = 'refunded', updated_at = ? WHERE id = ?", [now, payment.id]);
+        await db.run("UPDATE orders SET payment_status = 'refunded', updated_at = ? WHERE id = ?", [now, payment.order_id]);
+        if (rpRefund?.id) {
+          await db.run(
+            "UPDATE refunds SET status = 'processed', processed_at = ? WHERE provider_refund_id = ?",
+            [now, rpRefund.id]
+          );
+        }
+      });
+      sendJson(res, 200, { received: true, status: 'refunded' });
       return;
     }
 
@@ -132,18 +273,18 @@ export function registerPaymentRoutes(router) {
 }
 
 export async function processOrderRefund(db, providers, ctx, { orderId, amount = null, reason }) {
-  const order = db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
+  const order = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
   if (!order) throw notFound('Order not found');
-  const payment = db.get(
+  const payment = await db.get(
     "SELECT * FROM payments WHERE order_id = ? AND status IN ('succeeded', 'partially_refunded', 'cod_pending') ORDER BY created_at DESC LIMIT 1",
     [orderId]
   );
   if (!payment) throw badRequest('No refundable payment found for this order');
 
-  const alreadyRefunded = db.get(
+  const alreadyRefunded = (await db.get(
     "SELECT COALESCE(SUM(amount), 0) AS total FROM refunds WHERE payment_id = ? AND status IN ('pending', 'processed')",
     [payment.id]
-  ).total;
+  )).total;
   const maxRefundable = roundMoney(Number(payment.amount) - Number(alreadyRefunded));
   const refundAmount = amount === null ? maxRefundable : roundMoney(amount);
   if (refundAmount <= 0 || refundAmount > maxRefundable) {
@@ -155,8 +296,8 @@ export async function processOrderRefund(db, providers, ctx, { orderId, amount =
   const isFull = Math.abs(Number(alreadyRefunded) + refundAmount - Number(payment.amount)) < 0.01;
   const now = new Date().toISOString();
 
-  db.transaction(() => {
-    db.run(
+  await db.transaction(async () => {
+    await db.run(
       `INSERT INTO refunds (id, payment_id, order_id, amount, reason, status, provider_refund_id, initiated_by, processed_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -165,21 +306,21 @@ export async function processOrderRefund(db, providers, ctx, { orderId, amount =
         ctx.user?.id || null, providerResult.status === 'processed' ? now : null,
       ]
     );
-    db.run('UPDATE payments SET status = ?, updated_at = ? WHERE id = ?', [
+    await db.run('UPDATE payments SET status = ?, updated_at = ? WHERE id = ?', [
       isFull ? 'refunded' : 'partially_refunded', now, payment.id,
     ]);
-    db.run(
+    await db.run(
       'UPDATE orders SET payment_status = ?, status = ?, updated_at = ? WHERE id = ?',
       [isFull ? 'refunded' : 'partially_refunded', isFull ? 'refunded' : order.status, now, orderId]
     );
-    db.run(
+    await db.run(
       `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by_user_id, changed_by_role, note)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [randomId(), orderId, order.status, isFull ? 'refunded' : order.status, ctx.user?.id || null, ctx.user?.role || 'admin', `Refund ${refundAmount}: ${reason}`]
     );
-    if (isFull) reverseOrderEarnings(db, orderId);
+    if (isFull) await reverseOrderEarnings(db, orderId);
 
-    recordAudit(db, ctx, {
+    await recordAudit(db, ctx, {
       action: 'payment.refund_initiated',
       targetType: 'refund',
       targetId: refundId,
@@ -196,5 +337,5 @@ export async function processOrderRefund(db, providers, ctx, { orderId, amount =
     referenceId: orderId,
   });
 
-  return db.get('SELECT * FROM refunds WHERE id = ?', [refundId]);
+  return await db.get('SELECT * FROM refunds WHERE id = ?', [refundId]);
 }

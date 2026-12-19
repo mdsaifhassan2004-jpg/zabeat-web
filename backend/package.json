@@ -14,5 +14,8 @@
     "seed:system": "node src/db/seedSystem.js",
     "bootstrap:admin": "node src/db/bootstrapAdmin.js",
     "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
   }
 }

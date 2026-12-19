@@ -12,15 +12,15 @@ import { requireAuth } from '../../middleware/auth.js';
 
 export function registerCustomerRoutes(router) {
   // Addresses CRUD
-  router.get('/api/addresses', requireAuth, (ctx) => {
-    const rows = ctx.db.all(
+  router.get('/api/addresses', requireAuth, async (ctx) => {
+    const rows = await ctx.db.all(
       'SELECT * FROM addresses WHERE user_id = ? ORDER BY is_default DESC, created_at DESC',
       [ctx.user.id]
     );
     sendJson(ctx.res, 200, { addresses: rows });
   });
 
-  router.post('/api/addresses', requireAuth, (ctx) => {
+  router.post('/api/addresses', requireAuth, async (ctx) => {
     const { body, db, user, res } = ctx;
     const label = cleanString(body.label || 'Home', { min: 1, max: 40, field: 'label' });
     const recipientName = cleanString(body.recipientName || user.fullName, { min: 2, max: 120, field: 'recipientName' });
@@ -37,37 +37,39 @@ export function registerCustomerRoutes(router) {
     const isDefault = validateBoolean(body.isDefault, false);
 
     const id = randomId();
-    db.transaction(() => {
-      const existingCount = db.get('SELECT COUNT(*) AS cnt FROM addresses WHERE user_id = ?', [user.id]).cnt;
+    await db.transaction(async () => {
+      const existingCount = (await db.get('SELECT COUNT(*) AS cnt FROM addresses WHERE user_id = ?', [user.id])).cnt;
       const shouldDefault = isDefault || existingCount === 0;
       if (shouldDefault) {
-        db.run('UPDATE addresses SET is_default = 0 WHERE user_id = ?', [user.id]);
+        await db.run('UPDATE addresses SET is_default = 0 WHERE user_id = ?', [user.id]);
       }
-      db.run(
+      await db.run(
         `INSERT INTO addresses (id, user_id, label, recipient_name, recipient_phone, line1, line2, landmark, city, state, postal_code, country, latitude, longitude, is_default)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, user.id, label, recipientName, recipientPhone, line1, line2, landmark, city, state, postalCode, country, latitude, longitude, shouldDefault ? 1 : 0]
       );
       if (shouldDefault) {
-        db.run('INSERT OR IGNORE INTO customer_profiles (user_id) VALUES (?)', [user.id]);
-        db.run('UPDATE customer_profiles SET default_address_id = ? WHERE user_id = ?', [id, user.id]);
+        await db.run('INSERT INTO customer_profiles (user_id) VALUES (?) ON CONFLICT (user_id) DO NOTHING', [user.id]);
+        await db.run('UPDATE customer_profiles SET default_address_id = ? WHERE user_id = ?', [id, user.id]);
       }
     });
 
-    sendJson(res, 201, { address: db.get('SELECT * FROM addresses WHERE id = ?', [id]) });
+    sendJson(res, 201, { address: await db.get('SELECT * FROM addresses WHERE id = ?', [id]) });
   });
 
-  router.patch('/api/addresses/:id', requireAuth, (ctx) => {
+  router.patch('/api/addresses/:id', requireAuth, async (ctx) => {
     const { body, db, user, params, res } = ctx;
-    const addr = db.get('SELECT * FROM addresses WHERE id = ? AND user_id = ?', [params.id, user.id]);
+    const addr = await db.get('SELECT * FROM addresses WHERE id = ? AND user_id = ?', [params.id, user.id]);
     if (!addr) throw notFound('Address not found');
 
     const isDefault = body.isDefault !== undefined ? validateBoolean(body.isDefault) : Boolean(addr.is_default);
-    db.transaction(() => {
+    await db.transaction(async () => {
       if (isDefault) {
-        db.run('UPDATE addresses SET is_default = 0 WHERE user_id = ?', [user.id]);
+        await db.run('UPDATE addresses SET is_default = 0 WHERE user_id = ?', [user.id]);
+        await db.run('INSERT INTO customer_profiles (user_id) VALUES (?) ON CONFLICT (user_id) DO NOTHING', [user.id]);
+        await db.run('UPDATE customer_profiles SET default_address_id = ? WHERE user_id = ?', [params.id, user.id]);
       }
-      db.run(
+      await db.run(
         `UPDATE addresses
          SET label = ?, recipient_name = ?, recipient_phone = ?, line1 = ?, line2 = ?, landmark = ?,
              city = ?, state = ?, postal_code = ?, country = ?, latitude = ?, longitude = ?, is_default = ?, updated_at = ?
@@ -92,45 +94,45 @@ export function registerCustomerRoutes(router) {
         ]
       );
     });
-    sendJson(res, 200, { address: db.get('SELECT * FROM addresses WHERE id = ?', [params.id]) });
+    sendJson(res, 200, { address: await db.get('SELECT * FROM addresses WHERE id = ?', [params.id]) });
   });
 
-  router.delete('/api/addresses/:id', requireAuth, (ctx) => {
+  router.delete('/api/addresses/:id', requireAuth, async (ctx) => {
     const { db, user, params, res } = ctx;
-    const addr = db.get('SELECT id FROM addresses WHERE id = ? AND user_id = ?', [params.id, user.id]);
+    const addr = await db.get('SELECT id FROM addresses WHERE id = ? AND user_id = ?', [params.id, user.id]);
     if (!addr) throw notFound('Address not found');
-    db.run('DELETE FROM addresses WHERE id = ? AND user_id = ?', [params.id, user.id]);
+    await db.run('DELETE FROM addresses WHERE id = ? AND user_id = ?', [params.id, user.id]);
     sendJson(res, 200, { deleted: true });
   });
 
   // Notifications
-  router.get('/api/notifications', requireAuth, (ctx) => {
-    const rows = ctx.db.all(
+  router.get('/api/notifications', requireAuth, async (ctx) => {
+    const rows = await ctx.db.all(
       `SELECT id, title, body, event_type, reference_type, reference_id, push_status, is_read, created_at
        FROM notifications WHERE user_id = ?
        ORDER BY created_at DESC LIMIT 100`,
       [ctx.user.id]
     );
-    const unreadCount = ctx.db.get(
+    const unreadCount = (await ctx.db.get(
       'SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0',
       [ctx.user.id]
-    ).cnt;
+    )).cnt;
     sendJson(ctx.res, 200, { notifications: rows, unreadCount });
   });
 
-  router.post('/api/notifications/:id/read', requireAuth, (ctx) => {
-    ctx.db.run('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [ctx.params.id, ctx.user.id]);
+  router.post('/api/notifications/:id/read', requireAuth, async (ctx) => {
+    await ctx.db.run('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [ctx.params.id, ctx.user.id]);
     sendJson(ctx.res, 200, { updated: true });
   });
 
-  router.post('/api/notifications/read-all', requireAuth, (ctx) => {
-    ctx.db.run('UPDATE notifications SET is_read = 1 WHERE user_id = ?', [ctx.user.id]);
+  router.post('/api/notifications/read-all', requireAuth, async (ctx) => {
+    await ctx.db.run('UPDATE notifications SET is_read = 1 WHERE user_id = ?', [ctx.user.id]);
     sendJson(ctx.res, 200, { updated: true });
   });
 
   // Recently ordered items
-  router.get('/api/customers/recently-ordered', requireAuth, (ctx) => {
-    const items = ctx.db.all(
+  router.get('/api/customers/recently-ordered', requireAuth, async (ctx) => {
+    const items = await ctx.db.all(
       `SELECT oi.food_item_id, oi.item_name, oi.unit_price, oi.is_veg, oi.halal_status_snapshot,
               o.restaurant_id, r.name AS restaurant_name, fi.image_url, fi.is_available,
               MAX(o.created_at) AS last_ordered_at, COUNT(*) AS order_count
@@ -139,7 +141,8 @@ export function registerCustomerRoutes(router) {
        JOIN restaurants r ON r.id = o.restaurant_id
        LEFT JOIN food_items fi ON fi.id = oi.food_item_id
        WHERE o.customer_user_id = ? AND o.status != 'cancelled'
-       GROUP BY oi.food_item_id, oi.item_name, o.restaurant_id
+       GROUP BY oi.food_item_id, oi.item_name, oi.unit_price, oi.is_veg, oi.halal_status_snapshot,
+                o.restaurant_id, r.name, fi.image_url, fi.is_available
        ORDER BY last_ordered_at DESC
        LIMIT 12`,
       [ctx.user.id]

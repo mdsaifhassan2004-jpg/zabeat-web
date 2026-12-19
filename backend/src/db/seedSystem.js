@@ -50,10 +50,10 @@ const ROLE_PERMISSION_MAP = {
   ],
 };
 
-export function seedSystemData(db, config) {
-  db.transaction(() => {
+export async function seedSystemData(db, config) {
+  await db.transaction(async () => {
     for (const r of SYSTEM_ROLES) {
-      db.run(
+      await db.run(
         `INSERT INTO roles (id, name, description, is_system) VALUES (?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET description = excluded.description`,
         [r.id, r.name, r.description, r.is_system]
@@ -61,7 +61,7 @@ export function seedSystemData(db, config) {
     }
 
     for (const p of SYSTEM_PERMISSIONS) {
-      db.run(
+      await db.run(
         `INSERT INTO permissions (id, code, description, module) VALUES (?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET description = excluded.description, module = excluded.module`,
         [p.id, p.code, p.description, p.module]
@@ -70,8 +70,8 @@ export function seedSystemData(db, config) {
 
     for (const [roleId, permIds] of Object.entries(ROLE_PERMISSION_MAP)) {
       for (const permId of permIds) {
-        db.run(
-          'INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
+        await db.run(
+          'INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?) ON CONFLICT (role_id, permission_id) DO NOTHING',
           [roleId, permId]
         );
       }
@@ -93,17 +93,17 @@ export function seedSystemData(db, config) {
     ];
 
     for (const [key, value, description] of defaultSettings) {
-      db.run(
-        'INSERT OR IGNORE INTO platform_settings (key, value_json, description) VALUES (?, ?, ?)',
+      await db.run(
+        'INSERT INTO platform_settings (key, value_json, description) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING',
         [key, JSON.stringify(value), description]
       );
     }
 
-    const existingGlobalCommission = db.get(
+    const existingGlobalCommission = await db.get(
       "SELECT id FROM platform_commissions WHERE scope = 'global' LIMIT 1"
     );
     if (!existingGlobalCommission) {
-      db.run(
+      await db.run(
         "INSERT INTO platform_commissions (id, scope, restaurant_id, commission_percent) VALUES ('comm_global_default', 'global', NULL, ?)",
         [config.defaults.commissionPercent]
       );
@@ -113,9 +113,12 @@ export function seedSystemData(db, config) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const config = loadConfig();
-  const db = openDatabase(config);
-  runMigrations(db);
-  seedSystemData(db, config);
-  console.log('Seeded system RBAC roles, permissions, and default platform settings (no dummy business data).');
-  db.close();
+  const db = await openDatabase(config);
+  try {
+    await runMigrations(db);
+    await seedSystemData(db, config);
+    console.log('Seeded system RBAC roles, permissions, and default platform settings (no dummy business data).');
+  } finally {
+    await db.close();
+  }
 }

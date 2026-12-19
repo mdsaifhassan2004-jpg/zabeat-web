@@ -2,7 +2,7 @@ import { loadConfig } from './config/env.js';
 import { createZabeatApp } from './app.js';
 
 const config = loadConfig();
-const app = createZabeatApp(config);
+const app = await createZabeatApp(config);
 
 app.server.listen(config.port, config.host, () => {
   app.logger.info('zabeat.started', {

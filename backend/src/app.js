@@ -68,11 +68,11 @@ function tryServeAdminPanel(res, adminPanelDir, pathname) {
   return true;
 }
 
-export function createZabeatApp(config) {
+export async function createZabeatApp(config) {
   const logger = createLogger(config.nodeEnv);
-  const db = openDatabase(config);
-  runMigrations(db);
-  seedSystemData(db, config);
+  const db = await openDatabase(config);
+  await runMigrations(db);
+  await seedSystemData(db, config);
 
   const providers = {
     payment: createPaymentProvider(config),
@@ -116,7 +116,7 @@ export function createZabeatApp(config) {
 
       verifyCsrfIfCookieAuth(req, config, pathname);
 
-      const maxBody = pathname === '/api/uploads' ? 12 * 1024 * 1024 : 1 * 1024 * 1024;
+      const maxBody = (pathname === '/api/uploads' || pathname === '/api/uploads/') ? 12 * 1024 * 1024 : 1 * 1024 * 1024;
       const { body, rawBody } = await parseJsonBody(req, maxBody);
       const query = parseQuery(parsedUrl.searchParams);
 
@@ -170,10 +170,14 @@ export function createZabeatApp(config) {
     providers,
     logger,
     close() {
-      return new Promise((resolve) => {
-        server.close(() => {
-          db.close();
-          resolve();
+      return new Promise((resolve, reject) => {
+        server.close(async () => {
+          try {
+            await db.close();
+            resolve();
+          } catch (err) {
+            reject(err);
+          }
         });
       });
     },

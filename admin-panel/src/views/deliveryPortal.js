@@ -1,4 +1,4 @@
-import { apiRequest } from '../api.js';
+import { apiRequest, uploadFileAsBase64 } from '../api.js';
 import { formatMoney, formatDate } from '../state.js';
 import { el, loadingBox, errorBox, dataTable, statusBadge, field, toast, clear } from '../components/ui.js';
 
@@ -14,22 +14,44 @@ export async function renderDeliveryPortal(container) {
       const typeSel = el('select', {}, ['motorcycle', 'scooter', 'bicycle', 'car'].map((t) => el('option', { value: t, text: t })));
       const vehNum = el('input', { type: 'text', required: true, placeholder: 'MH01AB1234' });
       const licNum = el('input', { type: 'text', required: true, placeholder: 'Driving license #' });
+      const addrIn = el('input', { type: 'text', required: true, placeholder: 'Residential address' });
+      const payoutIn = el('input', { type: 'text', required: true, placeholder: 'Bank A/C or UPI ID for payouts' });
+      const docIn = el('input', { type: 'file', accept: '.pdf,.png,.jpg,.jpeg,.webp' });
       container.appendChild(el('div', { className: 'card' }, [
         el('div', { className: 'card-header' }, [el('h3', { text: 'Delivery Partner Onboarding' })]),
         el('form', {
           onSubmit: async (e) => {
             e.preventDefault();
             try {
+              const documentFileIds = [];
+              if (docIn.files?.[0]) {
+                const uploaded = await uploadFileAsBase64(docIn.files[0], 'delivery_doc');
+                documentFileIds.push(uploaded.file.id);
+              }
               await apiRequest('/api/delivery/onboarding', {
                 method: 'POST',
-                body: { vehicleType: typeSel.value, vehicleNumber: vehNum.value.trim(), licenseNumber: licNum.value.trim() },
+                body: {
+                  vehicleType: typeSel.value,
+                  vehicleNumber: vehNum.value.trim(),
+                  licenseNumber: licNum.value.trim(),
+                  residentialAddress: addrIn.value.trim(),
+                  payoutAccount: payoutIn.value.trim(),
+                  documentFileIds,
+                },
               });
               toast('Application submitted for admin verification.');
               reload();
             } catch (err) { toast(err.message, 'error'); }
           },
         }, [
-          el('div', { className: 'form-grid' }, [field('Vehicle Type', typeSel), field('Vehicle Number', vehNum), field('License Number', licNum)]),
+          el('div', { className: 'form-grid' }, [
+            field('Vehicle Type', typeSel),
+            field('Vehicle Number', vehNum),
+            field('License Number', licNum),
+            field('Residential Address', addrIn),
+            field('Payout Account / UPI', payoutIn),
+            field('ID / License Document', docIn),
+          ]),
           el('button', { type: 'submit', className: 'btn btn-primary', text: 'Submit Application' }),
         ]),
       ]));
@@ -51,9 +73,9 @@ export async function renderDeliveryPortal(container) {
 
     container.appendChild(el('div', { className: 'kpi-grid' }, [
       el('div', { className: 'kpi-card emerald' }, [el('div', { className: 'kpi-label', text: 'Availability' }), el('div', { style: { marginTop: '8px' } }, statusBadge(partner.is_online ? 'online' : 'offline'))]),
-      el('div', { className: 'kpi-card' }, [el('div', { className: 'kpi-label', text: 'Total Deliveries' }), el('div', { className: 'kpi-value', text: String(summary.deliveries_count) })]),
+      el('div', { className: 'kpi-card' }, [el('div', { className: 'kpi-label', text: 'Today / Weekly' }), el('div', { className: 'kpi-value', text: `${formatMoney(summary.today_earnings || 0)} / ${formatMoney(summary.weekly_earnings || 0)}` })]),
       el('div', { className: 'kpi-card emerald' }, [el('div', { className: 'kpi-label', text: 'Total Earnings' }), el('div', { className: 'kpi-value', text: formatMoney(summary.total_earnings) })]),
-      el('div', { className: 'kpi-card accent' }, [el('div', { className: 'kpi-label', text: 'Pending Payout' }), el('div', { className: 'kpi-value', text: formatMoney(summary.pending_payout) })]),
+      el('div', { className: 'kpi-card accent' }, [el('div', { className: 'kpi-label', text: 'Deliveries / Rating' }), el('div', { className: 'kpi-value', text: `${summary.deliveries_count} · ★ ${Number(partner.rating_avg || 0).toFixed(1)}` })]),
     ]));
 
     container.appendChild(el('div', { className: 'card' }, [
@@ -63,9 +85,11 @@ export async function renderDeliveryPortal(container) {
           className: `btn ${partner.is_online ? 'btn-danger' : 'btn-primary'}`,
           text: partner.is_online ? 'Go Offline' : 'Go Online',
           onClick: async () => {
-            await apiRequest('/api/delivery/availability', { method: 'PATCH', body: { isOnline: !partner.is_online } });
-            toast(partner.is_online ? 'You are now offline.' : 'You are now online.');
-            reload();
+            try {
+              await apiRequest('/api/delivery/availability', { method: 'PATCH', body: { isOnline: !partner.is_online } });
+              toast(partner.is_online ? 'You are now offline.' : 'You are now online.');
+              reload();
+            } catch (err) { toast(err.message, 'error'); }
           },
         }),
       ]),
@@ -84,7 +108,17 @@ export async function renderDeliveryPortal(container) {
             statusBadge(a.status),
             el('div', { className: 'toolbar' }, [
               a.status === 'assigned_to_delivery_partner'
-                ? el('button', { className: 'btn btn-primary btn-sm', text: 'Confirm Pickup', onClick: async () => { await apiRequest(`/api/delivery/orders/${a.id}/pickup`, { method: 'POST' }); toast('Pickup confirmed.'); reload(); } })
+                ? el('button', {
+                    className: 'btn btn-primary btn-sm',
+                    text: 'Confirm Pickup',
+                    onClick: async () => {
+                      try {
+                        await apiRequest(`/api/delivery/orders/${a.id}/pickup`, { method: 'POST' });
+                        toast('Pickup confirmed.');
+                        reload();
+                      } catch (err) { toast(err.message, 'error'); }
+                    },
+                  })
                 : null,
               ['picked_up', 'out_for_delivery'].includes(a.status)
                 ? el('button', {
@@ -93,12 +127,14 @@ export async function renderDeliveryPortal(container) {
                     onClick: async () => {
                       if (navigator.geolocation) {
                         navigator.geolocation.getCurrentPosition(async (pos) => {
-                          await apiRequest(`/api/delivery/orders/${a.id}/location`, {
-                            method: 'POST',
-                            body: { latitude: pos.coords.latitude, longitude: pos.coords.longitude },
-                          });
-                          toast('Location updated.');
-                          reload();
+                          try {
+                            await apiRequest(`/api/delivery/orders/${a.id}/location`, {
+                              method: 'POST',
+                              body: { latitude: pos.coords.latitude, longitude: pos.coords.longitude },
+                            });
+                            toast('Location updated.');
+                            reload();
+                          } catch (err) { toast(err.message, 'error'); }
                         }, () => toast('Enable browser geolocation to send live coordinates.', 'error'));
                       } else {
                         toast('Geolocation API unavailable in this browser.', 'error');

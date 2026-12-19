@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import {
   randomId,
   generateOrderNumber,
@@ -23,17 +24,20 @@ import {
 import { notifyUser } from '../../services/notificationService.js';
 import { recordAudit } from '../../services/auditService.js';
 
-export function issueDeliveryOtp(db, config, orderId, customerUserId, deliveryAssignmentId) {
+export const orderEventBus = new EventEmitter();
+orderEventBus.setMaxListeners(200);
+
+export async function issueDeliveryOtp(db, config, orderId, customerUserId, deliveryAssignmentId) {
   const otp = generateNumericOtp(6);
   const hash = sha256Hex(`delivery_otp:${orderId}:${otp}:${config.jwtSecret}`);
   const encrypted = encryptSmallSecret(otp, config.otpEncKey);
   const expiresAt = new Date(Date.now() + 6 * 3600_000).toISOString();
 
-  db.run('UPDATE delivery_assignments SET delivery_otp_hash = ?, delivery_otp_attempts = 0 WHERE id = ?', [
+  await db.run('UPDATE delivery_assignments SET delivery_otp_hash = ?, delivery_otp_attempts = 0 WHERE id = ?', [
     hash,
     deliveryAssignmentId,
   ]);
-  db.run(
+  await db.run(
     `INSERT INTO delivery_otp_handoffs (order_id, customer_user_id, encrypted_otp, expires_at, consumed_at)
      VALUES (?, ?, ?, ?, NULL)
      ON CONFLICT(order_id) DO UPDATE SET encrypted_otp = excluded.encrypted_otp, expires_at = excluded.expires_at, consumed_at = NULL`,
@@ -42,8 +46,8 @@ export function issueDeliveryOtp(db, config, orderId, customerUserId, deliveryAs
   return otp;
 }
 
-export function transitionOrderStatus(db, config, providers, ctx, { orderId, toStatus, note = '', skipOtpCheck = false }) {
-  const order = db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
+export async function transitionOrderStatus(db, config, providers, ctx, { orderId, toStatus, note = '', skipOtpCheck = false }) {
+  const order = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
   if (!order) throw notFound('Order not found');
 
   const role = ctx.user?.role || 'system';
@@ -55,11 +59,11 @@ export function transitionOrderStatus(db, config, providers, ctx, { orderId, toS
     throw forbidden('You can only update your own orders');
   }
   if (role === 'restaurant_owner') {
-    const rest = db.get('SELECT owner_user_id FROM restaurants WHERE id = ?', [order.restaurant_id]);
+    const rest = await db.get('SELECT owner_user_id FROM restaurants WHERE id = ?', [order.restaurant_id]);
     if (!rest || rest.owner_user_id !== ctx.user.id) throw forbidden('You do not own this restaurant');
   }
   if (role === 'delivery_partner') {
-    const partner = db.get('SELECT id FROM delivery_partners WHERE user_id = ?', [ctx.user.id]);
+    const partner = await db.get('SELECT id FROM delivery_partners WHERE user_id = ?', [ctx.user.id]);
     if (!partner || order.delivery_partner_id !== partner.id) {
       throw forbidden('You are not assigned to this delivery');
     }
@@ -71,50 +75,50 @@ export function transitionOrderStatus(db, config, providers, ctx, { orderId, toS
   }
 
   const now = new Date().toISOString();
-  db.transaction(() => {
+  await db.transaction(async () => {
     const updates = ['status = ?', 'updated_at = ?'];
     const params = [toStatus, now];
 
     if (toStatus === 'cancelled') {
       updates.push('cancel_reason = ?', 'cancelled_by = ?');
       params.push(note || 'Cancelled', ctx.user?.id || null);
-      reverseOrderEarnings(db, order.id);
+      await reverseOrderEarnings(db, order.id);
     }
     if (toStatus === 'delivered') {
       updates.push('delivered_at = ?');
       params.push(now);
       if (order.payment_method === 'cod' && order.payment_status === 'cod_pending') {
         updates.push("payment_status = 'paid'");
-        db.run("UPDATE payments SET status = 'succeeded', verified_server_side = 1, paid_at = ?, updated_at = ? WHERE order_id = ?", [
+        await db.run("UPDATE payments SET status = 'succeeded', verified_server_side = 1, paid_at = ?, updated_at = ? WHERE order_id = ?", [
           now, now, order.id,
         ]);
       }
-      db.run("UPDATE delivery_assignments SET status = 'delivered', delivered_at = ?, updated_at = ? WHERE order_id = ? AND status IN ('accepted', 'picked_up', 'out_for_delivery')", [
+      await db.run("UPDATE delivery_assignments SET status = 'delivered', delivered_at = ?, updated_at = ? WHERE order_id = ? AND status IN ('accepted', 'picked_up', 'out_for_delivery')", [
         now, now, order.id,
       ]);
-      db.run('UPDATE delivery_otp_handoffs SET consumed_at = ? WHERE order_id = ?', [now, order.id]);
+      await db.run('UPDATE delivery_otp_handoffs SET consumed_at = ? WHERE order_id = ?', [now, order.id]);
     }
     if (toStatus === 'refunded') {
       updates.push("payment_status = 'refunded'");
-      reverseOrderEarnings(db, order.id);
+      await reverseOrderEarnings(db, order.id);
     }
 
     params.push(order.id);
-    db.run(`UPDATE orders SET ${updates.join(', ')} WHERE id = ?`, params);
+    await db.run(`UPDATE orders SET ${updates.join(', ')} WHERE id = ?`, params);
 
-    db.run(
+    await db.run(
       `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by_user_id, changed_by_role, note)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [randomId(), order.id, order.status, toStatus, ctx.user?.id || null, role, note]
     );
 
     if (toStatus === 'delivered') {
-      const updatedOrder = db.get('SELECT * FROM orders WHERE id = ?', [order.id]);
-      recordDeliveredEarnings(db, updatedOrder);
+      const updatedOrder = await db.get('SELECT * FROM orders WHERE id = ?', [order.id]);
+      await recordDeliveredEarnings(db, updatedOrder);
     }
 
     if (role === 'admin' || role === 'super_admin') {
-      recordAudit(db, ctx, {
+      await recordAudit(db, ctx, {
         action: 'order.status_updated',
         targetType: 'order',
         targetId: order.id,
@@ -134,31 +138,39 @@ export function transitionOrderStatus(db, config, providers, ctx, { orderId, toS
     referenceId: order.id,
   }).catch(() => {});
 
+  orderEventBus.emit(`order:${order.id}`, {
+    orderId: order.id,
+    orderNumber: order.order_number,
+    status: toStatus,
+    note,
+    updatedAt: new Date().toISOString(),
+  });
+
   return db.get('SELECT * FROM orders WHERE id = ?', [order.id]);
 }
 
-function serializeOrderDetail(db, config, order, requestingUser) {
-  const items = db.all('SELECT * FROM order_items WHERE order_id = ?', [order.id]).map((i) => ({
+async function serializeOrderDetail(db, config, order, requestingUser) {
+  const items = (await db.all('SELECT * FROM order_items WHERE order_id = ?', [order.id])).map((i) => ({
     ...i,
     selectedCustomizations: parseJsonSafe(i.selected_customizations_json, []),
   }));
-  const history = db.all(
+  const history = await db.all(
     'SELECT from_status, to_status, changed_by_role, note, created_at FROM order_status_history WHERE order_id = ? ORDER BY created_at ASC',
     [order.id]
   );
-  const payments = db.all(
+  const payments = await db.all(
     'SELECT id, provider, method, amount, currency, status, provider_order_id, provider_payment_id, verified_server_side, paid_at, created_at FROM payments WHERE order_id = ? ORDER BY created_at DESC',
     [order.id]
   );
-  const refunds = db.all('SELECT * FROM refunds WHERE order_id = ? ORDER BY created_at DESC', [order.id]);
-  const restaurant = db.get(
+  const refunds = await db.all('SELECT * FROM refunds WHERE order_id = ? ORDER BY created_at DESC', [order.id]);
+  const restaurant = await db.get(
     'SELECT id, name, slug, phone, address_line1, city, latitude, longitude, logo_url, halal_status FROM restaurants WHERE id = ?',
     [order.restaurant_id]
   );
 
   let deliveryPartner = null;
   if (order.delivery_partner_id) {
-    deliveryPartner = db.get(
+    deliveryPartner = await db.get(
       `SELECT dp.id, dp.vehicle_type, dp.vehicle_number, dp.current_latitude, dp.current_longitude, dp.last_location_at, dp.rating_avg,
               u.full_name, u.phone
        FROM delivery_partners dp
@@ -168,7 +180,7 @@ function serializeOrderDetail(db, config, order, requestingUser) {
     );
   }
 
-  const latestLocations = db.all(
+  const latestLocations = await db.all(
     'SELECT latitude, longitude, heading, speed_kmh, recorded_at FROM delivery_locations WHERE order_id = ? ORDER BY recorded_at DESC LIMIT 20',
     [order.id]
   );
@@ -176,13 +188,13 @@ function serializeOrderDetail(db, config, order, requestingUser) {
   // Only the owning customer may see their unconsumed delivery OTP.
   let deliveryOtp = null;
   if (requestingUser && requestingUser.id === order.customer_user_id && !['delivered', 'cancelled', 'refunded'].includes(order.status)) {
-    const handoff = db.get('SELECT encrypted_otp, consumed_at, expires_at FROM delivery_otp_handoffs WHERE order_id = ?', [order.id]);
+    const handoff = await db.get('SELECT encrypted_otp, consumed_at, expires_at FROM delivery_otp_handoffs WHERE order_id = ?', [order.id]);
     if (handoff && !handoff.consumed_at && new Date(handoff.expires_at).getTime() > Date.now()) {
       deliveryOtp = decryptSmallSecret(handoff.encrypted_otp, config.otpEncKey);
     }
   }
 
-  const review = db.get('SELECT * FROM reviews WHERE order_id = ?', [order.id]);
+  const review = await db.get('SELECT * FROM reviews WHERE order_id = ?', [order.id]);
 
   return {
     ...order,
@@ -208,32 +220,32 @@ export function registerOrderRoutes(router) {
     const specialInstructions = cleanString(body.specialInstructions || '', { max: 500 });
     const idempotencyKey = String(req.headers['idempotency-key'] || body.idempotencyKey || '').trim() || null;
 
-    const enabledMethods = getSetting(db, 'enabled_payment_methods', config.payment.enabledMethods);
+    const enabledMethods = await getSetting(db, 'enabled_payment_methods', config.payment.enabledMethods);
     if (Array.isArray(enabledMethods) && !enabledMethods.includes(paymentMethod)) {
       throw badRequest(`Payment method '${paymentMethod}' is currently disabled`, 'PAYMENT_METHOD_DISABLED');
     }
 
     // Prevent duplicate order submission on retries.
     if (idempotencyKey) {
-      const existing = db.get('SELECT * FROM orders WHERE idempotency_key = ? AND customer_user_id = ?', [idempotencyKey, user.id]);
+      const existing = await db.get('SELECT * FROM orders WHERE idempotency_key = ? AND customer_user_id = ?', [idempotencyKey, user.id]);
       if (existing) {
         sendJson(res, 200, {
-          order: serializeOrderDetail(db, config, existing, user),
+          order: await serializeOrderDetail(db, config, existing, user),
           deduplicated: true,
         });
         return;
       }
     }
 
-    const address = db.get('SELECT * FROM addresses WHERE id = ? AND user_id = ?', [addressId, user.id]);
+    const address = await db.get('SELECT * FROM addresses WHERE id = ? AND user_id = ?', [addressId, user.id]);
     if (!address) throw notFound('Selected delivery address not found');
 
-    const cartSummary = buildCartSummary(db, config, providers, user.id, addressId);
+    const cartSummary = await buildCartSummary(db, config, providers, user.id, addressId);
     if (!cartSummary.restaurant || cartSummary.items.length === 0) {
       throw badRequest('Your cart is empty', 'EMPTY_CART');
     }
 
-    const restaurant = assertRestaurantOrderable(db, cartSummary.restaurant.id);
+    const restaurant = await assertRestaurantOrderable(db, cartSummary.restaurant.id);
     if (!restaurant.is_delivery_available) {
       throw badRequest('Delivery is currently unavailable for this restaurant', 'DELIVERY_UNAVAILABLE');
     }
@@ -258,9 +270,9 @@ export function registerOrderRoutes(router) {
       customer: user,
     });
 
-    const commissionRate = getEffectiveCommissionPercent(db, restaurant);
+    const commissionRate = await getEffectiveCommissionPercent(db, restaurant);
     const couponCheck = cartSummary.couponCode && !cartSummary.couponError
-      ? evaluateCoupon(db, {
+      ? await evaluateCoupon(db, {
           code: cartSummary.couponCode,
           userId: user.id,
           restaurantId: restaurant.id,
@@ -268,7 +280,7 @@ export function registerOrderRoutes(router) {
         })
       : { coupon: null, discount: 0 };
 
-    const taxPercent = Number(getSetting(db, 'tax_percent', config.defaults.taxPercent));
+    const taxPercent = Number(await getSetting(db, 'tax_percent', config.defaults.taxPercent));
     const taxable = Math.max(0, cartSummary.pricing.subtotal - couponCheck.discount);
     const taxAmount = roundMoney(taxable * (taxPercent / 100));
     const deliveryFee = cartSummary.pricing.deliveryFee;
@@ -295,8 +307,8 @@ export function registerOrderRoutes(router) {
     const paymentId = randomId();
     const initialPaymentStatus = paymentMethod === 'cod' ? 'cod_pending' : 'pending';
 
-    db.transaction(() => {
-      db.run(
+    await db.transaction(async () => {
+      await db.run(
         `INSERT INTO orders (
           id, order_number, customer_user_id, restaurant_id, address_snapshot_json,
           status, payment_method, payment_status, currency,
@@ -314,7 +326,7 @@ export function registerOrderRoutes(router) {
       );
 
       for (const item of cartSummary.items) {
-        db.run(
+        await db.run(
           `INSERT INTO order_items (
             id, order_id, food_item_id, item_name, unit_price, quantity,
             selected_customizations_json, customization_total, line_total, special_instructions,
@@ -328,21 +340,21 @@ export function registerOrderRoutes(router) {
         );
       }
 
-      db.run(
+      await db.run(
         `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by_user_id, changed_by_role, note)
          VALUES (?, ?, NULL, 'pending', ?, ?, 'Order placed')`,
         [randomId(), orderId, user.id, user.role]
       );
 
       if (couponCheck.coupon) {
-        db.run(
+        await db.run(
           'INSERT INTO coupon_redemptions (id, coupon_id, user_id, order_id, discount_amount) VALUES (?, ?, ?, ?, ?)',
           [randomId(), couponCheck.coupon.id, user.id, orderId, couponCheck.discount]
         );
-        db.run('UPDATE coupons SET used_count = used_count + 1 WHERE id = ?', [couponCheck.coupon.id]);
+        await db.run('UPDATE coupons SET used_count = used_count + 1 WHERE id = ?', [couponCheck.coupon.id]);
       }
 
-      db.run(
+      await db.run(
         `INSERT INTO payments (
           id, order_id, customer_user_id, provider, method, amount, currency,
           status, provider_order_id, idempotency_key, verified_server_side
@@ -355,8 +367,8 @@ export function registerOrderRoutes(router) {
       );
 
       // Clear cart atomically inside same transaction.
-      db.run('DELETE FROM cart_items WHERE cart_id = ?', [cartSummary.id]);
-      db.run('UPDATE carts SET restaurant_id = NULL, coupon_code = NULL, updated_at = ? WHERE id = ?', [
+      await db.run('DELETE FROM cart_items WHERE cart_id = ?', [cartSummary.id]);
+      await db.run('UPDATE carts SET restaurant_id = NULL, coupon_code = NULL, updated_at = ? WHERE id = ?', [
         new Date().toISOString(), cartSummary.id,
       ]);
     });
@@ -378,9 +390,9 @@ export function registerOrderRoutes(router) {
       referenceId: orderId,
     });
 
-    const created = db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
+    const created = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
     sendJson(res, 201, {
-      order: serializeOrderDetail(db, config, created, user),
+      order: await serializeOrderDetail(db, config, created, user),
       payment: {
         id: paymentId,
         provider: paymentIntent.provider,
@@ -392,7 +404,7 @@ export function registerOrderRoutes(router) {
   });
 
   // GET /api/orders (customer's orders)
-  router.get('/api/orders', requireAuth, (ctx) => {
+  router.get('/api/orders', requireAuth, async (ctx) => {
     const { db, query, user, res } = ctx;
     const { page, limit, offset } = parsePagination(query);
     const where = ['o.customer_user_id = ?'];
@@ -401,100 +413,147 @@ export function registerOrderRoutes(router) {
       where.push('o.status = ?');
       params.push(query.status);
     }
-    const total = db.get(`SELECT COUNT(*) AS cnt FROM orders o WHERE ${where.join(' AND ')}`, params).cnt;
-    const rows = db.all(
+    const total = (await db.get(`SELECT COUNT(*) AS cnt FROM orders o WHERE ${where.join(' AND ')}`, params)).cnt;
+    const rawRows = await db.all(
       `SELECT o.*, r.name AS restaurant_name, r.logo_url AS restaurant_logo_url, r.halal_status AS restaurant_halal_status
        FROM orders o
        JOIN restaurants r ON r.id = o.restaurant_id
        WHERE ${where.join(' AND ')}
        ORDER BY o.created_at DESC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
-    ).map((o) => ({
-      ...o,
-      addressSnapshot: parseJsonSafe(o.address_snapshot_json, {}),
-      items: db.all('SELECT * FROM order_items WHERE order_id = ?', [o.id]),
-    }));
+    );
+    const rows = [];
+    for (const o of rawRows) {
+      rows.push({
+        ...o,
+        addressSnapshot: parseJsonSafe(o.address_snapshot_json, {}),
+        items: await db.all('SELECT * FROM order_items WHERE order_id = ?', [o.id]),
+      });
+    }
     sendJson(res, 200, { orders: rows, pagination: { page, limit, total } });
   });
 
   // GET /api/orders/:id
-  router.get('/api/orders/:id', requireAuth, (ctx) => {
+  router.get('/api/orders/:id', requireAuth, async (ctx) => {
     const { db, config, params, user, res } = ctx;
-    const order = db.get('SELECT * FROM orders WHERE id = ? OR order_number = ?', [params.id, params.id]);
+    const order = await db.get('SELECT * FROM orders WHERE id = ? OR order_number = ?', [params.id, params.id]);
     if (!order) throw notFound('Order not found');
 
     const isAdmin = user.role === 'admin' || user.role === 'super_admin';
     const isCustomer = order.customer_user_id === user.id;
-    const rest = db.get('SELECT owner_user_id FROM restaurants WHERE id = ?', [order.restaurant_id]);
+    const rest = await db.get('SELECT owner_user_id FROM restaurants WHERE id = ?', [order.restaurant_id]);
     const isOwner = rest && rest.owner_user_id === user.id;
-    const dp = db.get('SELECT id FROM delivery_partners WHERE user_id = ?', [user.id]);
+    const dp = await db.get('SELECT id FROM delivery_partners WHERE user_id = ?', [user.id]);
     const isAssignedDriver = dp && order.delivery_partner_id === dp.id;
 
     if (!isAdmin && !isCustomer && !isOwner && !isAssignedDriver) {
       throw forbidden('Not authorized to view this order');
     }
 
-    sendJson(res, 200, { order: serializeOrderDetail(db, config, order, user) });
+    sendJson(res, 200, { order: await serializeOrderDetail(db, config, order, user) });
+  });
+
+  // GET /api/orders/:id/events — Server-Sent Events (SSE) live order stream
+  router.get('/api/orders/:id/events', requireAuth, async (ctx) => {
+    const { db, params, user, req, res } = ctx;
+    const order = await db.get('SELECT id, order_number, customer_user_id, restaurant_id, delivery_partner_id, status FROM orders WHERE id = ? OR order_number = ?', [params.id, params.id]);
+    if (!order) throw notFound('Order not found');
+
+    const isAdmin = user.role === 'admin' || user.role === 'super_admin';
+    const isCustomer = order.customer_user_id === user.id;
+    const rest = await db.get('SELECT owner_user_id FROM restaurants WHERE id = ?', [order.restaurant_id]);
+    const isOwner = rest && rest.owner_user_id === user.id;
+    const dp = await db.get('SELECT id FROM delivery_partners WHERE user_id = ?', [user.id]);
+    const isAssignedDriver = dp && order.delivery_partner_id === dp.id;
+
+    if (!isAdmin && !isCustomer && !isOwner && !isAssignedDriver) {
+      throw forbidden('Not authorized to subscribe to this order');
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    res.write(`event: connected\ndata: ${JSON.stringify({ orderId: order.id, status: order.status })}\n\n`);
+
+    const onUpdate = (payload) => {
+      res.write(`event: order_updated\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+    const channel = `order:${order.id}`;
+    orderEventBus.on(channel, onUpdate);
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 20_000);
+
+    await new Promise((resolve) => {
+      req.on('close', () => {
+        clearInterval(keepAlive);
+        orderEventBus.off(channel, onUpdate);
+        if (!res.writableEnded) res.end();
+        resolve();
+      });
+    });
   });
 
   // PATCH /api/orders/:id/status — role-aware transition endpoint
-  router.patch('/api/orders/:id/status', requireAuth, (ctx) => {
+  router.patch('/api/orders/:id/status', requireAuth, async (ctx) => {
     const toStatus = validateEnum(
       ctx.body.status,
       ['confirmed', 'preparing', 'ready_for_pickup', 'assigned_to_delivery_partner', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled', 'refunded'],
       'status'
     );
     const note = cleanString(ctx.body.note || '', { max: 300 });
-    const updated = transitionOrderStatus(ctx.db, ctx.config, ctx.providers, ctx, {
+    const updated = await transitionOrderStatus(ctx.db, ctx.config, ctx.providers, ctx, {
       orderId: ctx.params.id,
       toStatus,
       note,
     });
-    sendJson(ctx.res, 200, { order: serializeOrderDetail(ctx.db, ctx.config, updated, ctx.user) });
+    sendJson(ctx.res, 200, { order: await serializeOrderDetail(ctx.db, ctx.config, updated, ctx.user) });
   });
 
   // POST /api/orders/:id/cancel
-  router.post('/api/orders/:id/cancel', requireAuth, (ctx) => {
+  router.post('/api/orders/:id/cancel', requireAuth, async (ctx) => {
     const reason = cleanString(ctx.body.reason || 'Cancelled by user', { max: 300 });
-    const updated = transitionOrderStatus(ctx.db, ctx.config, ctx.providers, ctx, {
+    const updated = await transitionOrderStatus(ctx.db, ctx.config, ctx.providers, ctx, {
       orderId: ctx.params.id,
       toStatus: 'cancelled',
       note: reason,
     });
-    sendJson(ctx.res, 200, { order: serializeOrderDetail(ctx.db, ctx.config, updated, ctx.user) });
+    sendJson(ctx.res, 200, { order: await serializeOrderDetail(ctx.db, ctx.config, updated, ctx.user) });
   });
 
   // POST /api/orders/:id/reorder — clones still-available items into cart
-  router.post('/api/orders/:id/reorder', requireAuth, (ctx) => {
+  router.post('/api/orders/:id/reorder', requireAuth, async (ctx) => {
     const { db, config, providers, params, user, res } = ctx;
-    const order = db.get('SELECT * FROM orders WHERE id = ? AND customer_user_id = ?', [params.id, user.id]);
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND customer_user_id = ?', [params.id, user.id]);
     if (!order) throw notFound('Order not found');
-    const items = db.all('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
+    const items = await db.all('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
 
     const added = [];
     const skipped = [];
-    db.transaction(() => {
-      let cart = db.get('SELECT * FROM carts WHERE user_id = ?', [user.id]);
+    await db.transaction(async () => {
+      let cart = await db.get('SELECT * FROM carts WHERE user_id = ?', [user.id]);
       if (!cart) {
         const cid = randomId();
-        db.run('INSERT INTO carts (id, user_id) VALUES (?, ?)', [cid, user.id]);
-        cart = db.get('SELECT * FROM carts WHERE id = ?', [cid]);
+        await db.run('INSERT INTO carts (id, user_id) VALUES (?, ?)', [cid, user.id]);
+        cart = await db.get('SELECT * FROM carts WHERE id = ?', [cid]);
       }
-      db.run('DELETE FROM cart_items WHERE cart_id = ?', [cart.id]);
-      db.run('UPDATE carts SET restaurant_id = ?, coupon_code = NULL, updated_at = ? WHERE id = ?', [
+      await db.run('DELETE FROM cart_items WHERE cart_id = ?', [cart.id]);
+      await db.run('UPDATE carts SET restaurant_id = ?, coupon_code = NULL, updated_at = ? WHERE id = ?', [
         order.restaurant_id, new Date().toISOString(), cart.id,
       ]);
 
       for (const item of items) {
         const live = item.food_item_id
-          ? db.get('SELECT id, is_available FROM food_items WHERE id = ? AND restaurant_id = ?', [item.food_item_id, order.restaurant_id])
+          ? await db.get('SELECT id, is_available FROM food_items WHERE id = ? AND restaurant_id = ?', [item.food_item_id, order.restaurant_id])
           : null;
         if (!live || !live.is_available) {
           skipped.push(item.item_name);
           continue;
         }
         const customIds = parseJsonSafe(item.selected_customizations_json, []).map((c) => c.id).filter(Boolean);
-        db.run(
+        await db.run(
           `INSERT INTO cart_items (id, cart_id, food_item_id, quantity, selected_customizations_json, special_instructions)
            VALUES (?, ?, ?, ?, ?, ?)`,
           [randomId(), cart.id, live.id, item.quantity, JSON.stringify(customIds), item.special_instructions || '']
@@ -503,16 +562,16 @@ export function registerOrderRoutes(router) {
       }
     });
 
-    sendJson(res, 200, { added, skipped, cart: buildCartSummary(db, config, providers, user.id) });
+    sendJson(res, 200, { added, skipped, cart: await buildCartSummary(db, config, providers, user.id) });
   });
 
   // POST /api/orders/:id/review
-  router.post('/api/orders/:id/review', requireAuth, (ctx) => {
+  router.post('/api/orders/:id/review', requireAuth, async (ctx) => {
     const { body, db, params, user, res } = ctx;
-    const order = db.get('SELECT * FROM orders WHERE id = ? AND customer_user_id = ?', [params.id, user.id]);
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND customer_user_id = ?', [params.id, user.id]);
     if (!order) throw notFound('Order not found');
     if (order.status !== 'delivered') throw badRequest('You can only review delivered orders');
-    if (db.get('SELECT id FROM reviews WHERE order_id = ?', [order.id])) {
+    if (await db.get('SELECT id FROM reviews WHERE order_id = ?', [order.id])) {
       throw conflict('You have already reviewed this order');
     }
 
@@ -521,32 +580,32 @@ export function registerOrderRoutes(router) {
     const comment = cleanString(body.comment || '', { max: 1000 });
     const id = randomId();
 
-    db.transaction(() => {
-      db.run(
+    await db.transaction(async () => {
+      await db.run(
         `INSERT INTO reviews (id, order_id, customer_user_id, restaurant_id, delivery_partner_id, restaurant_rating, delivery_rating, comment, is_visible)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         [id, order.id, user.id, order.restaurant_id, order.delivery_partner_id, restaurantRating, deliveryRating, comment]
       );
 
-      const restAgg = db.get(
+      const restAgg = await db.get(
         'SELECT AVG(restaurant_rating) AS avg_r, COUNT(*) AS cnt FROM reviews WHERE restaurant_id = ? AND is_visible = 1',
         [order.restaurant_id]
       );
-      db.run('UPDATE restaurants SET rating_avg = ?, rating_count = ? WHERE id = ?', [
+      await db.run('UPDATE restaurants SET rating_avg = ?, rating_count = ? WHERE id = ?', [
         roundMoney(restAgg.avg_r || 0), restAgg.cnt, order.restaurant_id,
       ]);
 
       if (order.delivery_partner_id && deliveryRating !== null) {
-        const dpAgg = db.get(
+        const dpAgg = await db.get(
           'SELECT AVG(delivery_rating) AS avg_r, COUNT(*) AS cnt FROM reviews WHERE delivery_partner_id = ? AND delivery_rating IS NOT NULL AND is_visible = 1',
           [order.delivery_partner_id]
         );
-        db.run('UPDATE delivery_partners SET rating_avg = ?, rating_count = ? WHERE id = ?', [
+        await db.run('UPDATE delivery_partners SET rating_avg = ?, rating_count = ? WHERE id = ?', [
           roundMoney(dpAgg.avg_r || 0), dpAgg.cnt, order.delivery_partner_id,
         ]);
       }
     });
 
-    sendJson(res, 201, { review: db.get('SELECT * FROM reviews WHERE id = ?', [id]) });
+    sendJson(res, 201, { review: await db.get('SELECT * FROM reviews WHERE id = ?', [id]) });
   });
 }

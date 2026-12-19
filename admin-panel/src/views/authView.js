@@ -44,7 +44,7 @@ export function renderAuthView(container, onAuthenticated) {
     } else if (mode === 'register') {
       const nameIn = el('input', { type: 'text', required: true, placeholder: 'Full Name' });
       const emailIn = el('input', { type: 'email', placeholder: 'you@example.com' });
-      const phoneIn = el('input', { type: 'tel', placeholder: '+919876543210' });
+      const phoneIn = el('input', { type: 'tel', required: true, placeholder: '+919876543210' });
       const pwIn = el('input', { type: 'password', required: true, placeholder: 'Min 8 chars, letters + numbers' });
       const roleIn = el('select', {}, [
         el('option', { value: 'restaurant_owner', text: 'Restaurant Owner' }),
@@ -64,7 +64,7 @@ export function renderAuthView(container, onAuthenticated) {
               body: {
                 fullName: nameIn.value.trim(),
                 email: emailIn.value.trim() || undefined,
-                phone: phoneIn.value.trim() || undefined,
+                phone: phoneIn.value.trim(),
                 password: pwIn.value,
                 role: roleIn.value,
               },
@@ -82,7 +82,7 @@ export function renderAuthView(container, onAuthenticated) {
         field('Account Type', roleIn),
         field('Full Name', nameIn),
         field('Email', emailIn),
-        field('Phone', phoneIn),
+        field('Phone *', phoneIn),
         field('Password', pwIn),
         errNode,
         submitBtn,

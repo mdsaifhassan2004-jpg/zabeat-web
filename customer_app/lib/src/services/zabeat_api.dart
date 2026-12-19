@@ -10,13 +10,13 @@ class ZabeatApi {
   Future<(ZabeatUser, AuthTokens)> register({
     required String fullName,
     String? email,
-    String? phone,
+    required String phone,
     required String password,
   }) async {
     final Map<String, dynamic> res = await client.request('POST', '/api/auth/register', body: <String, dynamic>{
       'fullName': fullName,
       if (email != null && email.isNotEmpty) 'email': email,
-      if (phone != null && phone.isNotEmpty) 'phone': phone,
+      'phone': phone,
       'password': password,
       'role': 'customer',
     });
@@ -35,8 +35,8 @@ class ZabeatApi {
     return (ZabeatUser.fromJson(res['user'] as Map<String, dynamic>), tokens);
   }
 
-  Future<void> requestOtp({required String destination, required String purpose}) async {
-    await client.request('POST', '/api/auth/otp/request', body: <String, dynamic>{
+  Future<Map<String, dynamic>> requestOtp({required String destination, required String purpose}) {
+    return client.request('POST', '/api/auth/otp/request', body: <String, dynamic>{
       'destination': destination,
       'purpose': purpose,
     });
@@ -48,6 +48,20 @@ class ZabeatApi {
       'purpose': purpose,
       'code': code,
     });
+  }
+
+  Future<(ZabeatUser, AuthTokens)> loginWithOtp({
+    required String destination,
+    required String code,
+  }) async {
+    final Map<String, dynamic> res = await client.request('POST', '/api/auth/otp/verify', body: <String, dynamic>{
+      'destination': destination,
+      'purpose': 'login',
+      'code': code,
+    });
+    final AuthTokens tokens = AuthTokens.fromJson(res['tokens'] as Map<String, dynamic>);
+    client.setTokens(tokens);
+    return (ZabeatUser.fromJson(res['user'] as Map<String, dynamic>), tokens);
   }
 
   Future<void> forgotPassword(String destination) async {
@@ -69,16 +83,111 @@ class ZabeatApi {
     client.setTokens(null);
   }
 
-  Future<ZabeatUser> updateProfile({String? fullName, String? phone, String? email}) async {
+  Future<ZabeatUser> getMe() async {
+    final Map<String, dynamic> res = await client.request('GET', '/api/auth/me');
+    return ZabeatUser.fromJson(res['user'] as Map<String, dynamic>);
+  }
+
+  Future<ZabeatUser> updateProfile({String? fullName, String? phone, String? email, String? avatarUrl}) async {
     final Map<String, dynamic> res = await client.request('PATCH', '/api/auth/me', body: <String, dynamic>{
       if (fullName != null) 'fullName': fullName,
       if (phone != null) 'phone': phone,
       if (email != null) 'email': email,
+      if (avatarUrl != null) 'avatarUrl': avatarUrl,
     });
     return ZabeatUser.fromJson(res['user'] as Map<String, dynamic>);
   }
 
-  Future<Map<String, dynamic>> getHome() => client.request('GET', '/api/home');
+  Future<String> uploadAvatar({
+    required String fileName,
+    required String mimeType,
+    required String base64Data,
+  }) async {
+    final Map<String, dynamic> res = await client.request('POST', '/api/uploads', body: <String, dynamic>{
+      'purpose': 'avatar',
+      'fileName': fileName,
+      'mimeType': mimeType,
+      'dataBase64': base64Data,
+    });
+    final Map<String, dynamic> file = res['file'] as Map<String, dynamic>;
+    return file['url'] as String? ?? '';
+  }
+
+  Future<ZabeatUser> changePassword({
+    required String currentPassword,
+    required String newPassword,
+    required String destination,
+    required String otpCode,
+  }) async {
+    final Map<String, dynamic> res = await client.request('POST', '/api/auth/password/change', body: <String, dynamic>{
+      'currentPassword': currentPassword,
+      'newPassword': newPassword,
+      'destination': destination,
+      'otpCode': otpCode,
+    });
+    if (res['tokens'] is Map<String, dynamic>) {
+      client.setTokens(AuthTokens.fromJson(res['tokens'] as Map<String, dynamic>));
+    }
+    return ZabeatUser.fromJson(res['user'] as Map<String, dynamic>);
+  }
+
+  Future<Map<String, dynamic>> getHome({double? lat, double? lng}) {
+    final Map<String, String> qs = <String, String>{};
+    if (lat != null && lng != null) {
+      qs['lat'] = '$lat';
+      qs['lng'] = '$lng';
+    }
+    final String suffix = qs.isEmpty ? '' : '?${Uri(queryParameters: qs).query}';
+    return client.request('GET', '/api/home$suffix');
+  }
+
+  Future<({List<RestaurantModel> restaurants, List<FoodItemModel> foodItems, int total, int page, int limit})> searchRestaurantsPaged({
+    String? query,
+    String? cuisine,
+    int? priceTier,
+    double? minRating,
+    bool halalVerifiedOnly = false,
+    bool openNowOnly = false,
+    String sort = 'recommended',
+    int page = 1,
+    int limit = 20,
+    double? lat,
+    double? lng,
+  }) async {
+    final Map<String, String> qs = <String, String>{
+      'page': '$page',
+      'limit': '$limit',
+      'sort': sort,
+    };
+    if (query != null && query.isNotEmpty) qs['q'] = query;
+    if (cuisine != null && cuisine.isNotEmpty) qs['cuisine'] = cuisine;
+    if (priceTier != null) qs['priceTier'] = '$priceTier';
+    if (minRating != null) qs['minRating'] = '$minRating';
+    if (halalVerifiedOnly) qs['halalVerified'] = 'true';
+    if (openNowOnly) qs['openNow'] = 'true';
+    if (lat != null && lng != null) {
+      qs['lat'] = '$lat';
+      qs['lng'] = '$lng';
+    }
+    final String suffix = '?${Uri(queryParameters: qs).query}';
+    final Map<String, dynamic> res = await client.request('GET', '/api/restaurants$suffix');
+    final Map<String, dynamic> pag = (res['pagination'] as Map<String, dynamic>?) ?? const <String, dynamic>{};
+    final List<RestaurantModel> list = (res['restaurants'] as List<dynamic>? ?? const <dynamic>[])
+        .whereType<Map<String, dynamic>>()
+        .map(RestaurantModel.fromJson)
+        .toList();
+    final List<FoodItemModel> foodItems = (res['foodItems'] as List<dynamic>? ?? const <dynamic>[])
+        .whereType<Map<String, dynamic>>()
+        .map(FoodItemModel.fromJson)
+        .toList();
+    return (
+      restaurants: list,
+      foodItems: foodItems,
+      total: (pag['total'] as num?)?.toInt() ?? list.length,
+      page: (pag['page'] as num?)?.toInt() ?? page,
+      limit: (pag['limit'] as num?)?.toInt() ?? limit,
+    );
+  }
 
   Future<List<RestaurantModel>> searchRestaurants({
     String? query,
@@ -86,19 +195,20 @@ class ZabeatApi {
     int? priceTier,
     double? minRating,
     bool halalVerifiedOnly = false,
+    bool openNowOnly = false,
+    String sort = 'recommended',
   }) async {
-    final Map<String, String> qs = <String, String>{};
-    if (query != null && query.isNotEmpty) qs['q'] = query;
-    if (cuisine != null && cuisine.isNotEmpty) qs['cuisine'] = cuisine;
-    if (priceTier != null) qs['priceTier'] = '$priceTier';
-    if (minRating != null) qs['minRating'] = '$minRating';
-    if (halalVerifiedOnly) qs['halalVerified'] = 'true';
-    final String suffix = qs.isEmpty ? '' : '?${Uri(queryParameters: qs).query}';
-    final Map<String, dynamic> res = await client.request('GET', '/api/restaurants$suffix');
-    return (res['restaurants'] as List<dynamic>? ?? const <dynamic>[])
-        .whereType<Map<String, dynamic>>()
-        .map(RestaurantModel.fromJson)
-        .toList();
+    final ({List<RestaurantModel> restaurants, List<FoodItemModel> foodItems, int total, int page, int limit}) paged =
+        await searchRestaurantsPaged(
+      query: query,
+      cuisine: cuisine,
+      priceTier: priceTier,
+      minRating: minRating,
+      halalVerifiedOnly: halalVerifiedOnly,
+      openNowOnly: openNowOnly,
+      sort: sort,
+    );
+    return paged.restaurants;
   }
 
   Future<Map<String, dynamic>> getRestaurantDetail(String id) => client.request('GET', '/api/restaurants/$id');
@@ -123,19 +233,55 @@ class ZabeatApi {
     required String label,
     required String recipientName,
     required String line1,
+    String? line2,
+    String? landmark,
     required String city,
     required String state,
     required String postalCode,
+    bool isDefault = false,
   }) async {
     final Map<String, dynamic> res = await client.request('POST', '/api/addresses', body: <String, dynamic>{
       'label': label,
       'recipientName': recipientName,
       'line1': line1,
+      if (line2 != null && line2.isNotEmpty) 'line2': line2,
+      if (landmark != null && landmark.isNotEmpty) 'landmark': landmark,
       'city': city,
       'state': state,
       'postalCode': postalCode,
+      'isDefault': isDefault,
     });
     return AddressModel.fromJson(res['address'] as Map<String, dynamic>);
+  }
+
+  Future<AddressModel> updateAddress(
+    String id, {
+    String? label,
+    String? recipientName,
+    String? line1,
+    String? line2,
+    String? landmark,
+    String? city,
+    String? state,
+    String? postalCode,
+    bool? isDefault,
+  }) async {
+    final Map<String, dynamic> res = await client.request('PATCH', '/api/addresses/$id', body: <String, dynamic>{
+      if (label != null) 'label': label,
+      if (recipientName != null) 'recipientName': recipientName,
+      if (line1 != null) 'line1': line1,
+      if (line2 != null) 'line2': line2,
+      if (landmark != null) 'landmark': landmark,
+      if (city != null) 'city': city,
+      if (state != null) 'state': state,
+      if (postalCode != null) 'postalCode': postalCode,
+      if (isDefault != null) 'isDefault': isDefault,
+    });
+    return AddressModel.fromJson(res['address'] as Map<String, dynamic>);
+  }
+
+  Future<void> deleteAddress(String id) async {
+    await client.request('DELETE', '/api/addresses/$id');
   }
 
   Future<CartSummary> getCart({String? addressId}) async {
@@ -175,7 +321,12 @@ class ZabeatApi {
     return CartSummary.fromJson(res['cart'] as Map<String, dynamic>);
   }
 
-  Future<OrderModel> placeOrder({
+  Future<CartSummary> clearCart() async {
+    final Map<String, dynamic> res = await client.request('DELETE', '/api/cart');
+    return CartSummary.fromJson(res['cart'] as Map<String, dynamic>);
+  }
+
+  Future<({OrderModel order, Map<String, dynamic>? payment})> placeOrderWithPayment({
     required String addressId,
     required String paymentMethod,
     String specialInstructions = '',
@@ -191,7 +342,63 @@ class ZabeatApi {
         'specialInstructions': specialInstructions,
       },
     );
-    return OrderModel.fromJson(res['order'] as Map<String, dynamic>);
+    return (
+      order: OrderModel.fromJson(res['order'] as Map<String, dynamic>),
+      payment: res['payment'] as Map<String, dynamic>?,
+    );
+  }
+
+  Future<OrderModel> placeOrder({
+    required String addressId,
+    required String paymentMethod,
+    String specialInstructions = '',
+    String? idempotencyKey,
+  }) async {
+    final ({OrderModel order, Map<String, dynamic>? payment}) out = await placeOrderWithPayment(
+      addressId: addressId,
+      paymentMethod: paymentMethod,
+      specialInstructions: specialInstructions,
+      idempotencyKey: idempotencyKey,
+    );
+    return out.order;
+  }
+
+  Future<Map<String, dynamic>> getOrderPayments(String orderId) {
+    return client.request('GET', '/api/payments/order/$orderId');
+  }
+
+  Future<Map<String, dynamic>> verifyPayment({
+    required String orderId,
+    String? providerOrderId,
+    String? providerPaymentId,
+    String? signature,
+  }) {
+    return client.request('POST', '/api/payments/verify', body: <String, dynamic>{
+      'orderId': orderId,
+      if (providerOrderId != null) 'providerOrderId': providerOrderId,
+      if (providerPaymentId != null) 'providerPaymentId': providerPaymentId,
+      if (signature != null) 'signature': signature,
+    });
+  }
+
+  Future<Map<String, dynamic>> retryPayment({
+    required String orderId,
+    String? paymentMethod,
+  }) {
+    return client.request('POST', '/api/payments/retry', body: <String, dynamic>{
+      'orderId': orderId,
+      if (paymentMethod != null) 'paymentMethod': paymentMethod,
+    });
+  }
+
+  Future<Map<String, dynamic>> cancelPayment({
+    required String orderId,
+    String? reason,
+  }) {
+    return client.request('POST', '/api/payments/cancel', body: <String, dynamic>{
+      'orderId': orderId,
+      if (reason != null) 'reason': reason,
+    });
   }
 
   Future<List<OrderModel>> getOrders() async {
@@ -214,9 +421,18 @@ class ZabeatApi {
     return OrderModel.fromJson(res['order'] as Map<String, dynamic>);
   }
 
-  Future<CartSummary> reorder(String orderId) async {
+  Future<({CartSummary cart, List<String> added, List<String> skipped})> reorderWithSummary(String orderId) async {
     final Map<String, dynamic> res = await client.request('POST', '/api/orders/$orderId/reorder');
-    return CartSummary.fromJson(res['cart'] as Map<String, dynamic>);
+    return (
+      cart: CartSummary.fromJson(res['cart'] as Map<String, dynamic>),
+      added: (res['added'] as List<dynamic>? ?? const <dynamic>[]).map((dynamic e) => e.toString()).toList(),
+      skipped: (res['skipped'] as List<dynamic>? ?? const <dynamic>[]).map((dynamic e) => e.toString()).toList(),
+    );
+  }
+
+  Future<CartSummary> reorder(String orderId) async {
+    final ({CartSummary cart, List<String> added, List<String> skipped}) out = await reorderWithSummary(orderId);
+    return out.cart;
   }
 
   Future<void> submitReview({

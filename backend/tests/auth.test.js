@@ -1,10 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { sha256Hex } from '../src/utils/crypto.js';
 import { createTestHarness } from './helpers.js';
 
 test('auth: registration, phone/email login, refresh rotation, logout & password reset', async () => {
   const h = await createTestHarness();
   try {
+    // Registration requires a phone number
+    const missingPhone = await h.req('POST', '/api/auth/register', {
+      body: { fullName: 'No Phone', email: 'nophone@example.com', password: 'Password123', role: 'customer' },
+    });
+    assert.equal(missingPhone.status, 422);
+
     // Self-registration cannot escalate to admin or super_admin
     const badRole = await h.req('POST', '/api/auth/register', {
       body: { fullName: 'Sneaky', email: 'sneak@example.com', password: 'Password123', role: 'super_admin' },
@@ -54,6 +61,53 @@ test('auth: registration, phone/email login, refresh rotation, logout & password
       body: { identifier: 'amina@example.com', password: 'WrongPassword1' },
     });
     assert.equal(wrongPw.status, 401);
+
+    // Duplicate registration rejected
+    const dupPhone = await h.req('POST', '/api/auth/register', {
+      body: { fullName: 'Amina Dup', email: 'other@example.com', phone: '+919876543210', password: 'Password123', role: 'customer' },
+    });
+    assert.equal(dupPhone.status, 409);
+
+    // Change password requires email or phone OTP verification
+    const reLogin = await h.req('POST', '/api/auth/login', {
+      body: { identifier: 'amina@example.com', password: 'Password123' },
+    });
+    assert.equal(reLogin.status, 200);
+
+    const noOtpChange = await h.req('POST', '/api/auth/password/change', {
+      token: reLogin.data.tokens.accessToken,
+      body: { currentPassword: 'Password123', newPassword: 'NewPassword123', destination: 'amina@example.com', otpCode: '000000' },
+    });
+    assert.equal(noOtpChange.status, 400);
+
+    const otpReq = await h.req('POST', '/api/auth/otp/request', {
+      body: { destination: 'amina@example.com', purpose: 'password_reset' },
+    });
+    assert.equal(otpReq.status, 200);
+    const knownCode = '654321';
+    const knownHash = sha256Hex(`amina@example.com:password_reset:${knownCode}:${h.config.jwtSecret}`);
+    await h.app.db.run(
+      "UPDATE otp_codes SET code_hash = ? WHERE destination = 'amina@example.com' AND purpose = 'password_reset' AND consumed_at IS NULL",
+      [knownHash]
+    );
+
+    const badChange = await h.req('POST', '/api/auth/password/change', {
+      token: reLogin.data.tokens.accessToken,
+      body: { currentPassword: 'WrongPassword1', newPassword: 'NewPassword123', destination: 'amina@example.com', otpCode: knownCode },
+    });
+    assert.equal(badChange.status, 401);
+
+    const goodChange = await h.req('POST', '/api/auth/password/change', {
+      token: reLogin.data.tokens.accessToken,
+      body: { currentPassword: 'Password123', newPassword: 'NewPassword123', destination: 'amina@example.com', otpCode: knownCode },
+    });
+    assert.equal(goodChange.status, 200);
+    assert.ok(goodChange.data.tokens.accessToken);
+
+    const loginNewPw = await h.req('POST', '/api/auth/login', {
+      body: { identifier: 'amina@example.com', password: 'NewPassword123' },
+    });
+    assert.equal(loginNewPw.status, 200);
   } finally {
     await h.close();
   }

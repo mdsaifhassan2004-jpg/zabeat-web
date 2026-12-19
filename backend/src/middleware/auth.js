@@ -1,8 +1,8 @@
 import { unauthorized, forbidden } from '../utils/errors.js';
 import { verifyJwt } from '../utils/crypto.js';
 
-function loadUserAuth(db, userId) {
-  const user = db.get(
+async function loadUserAuth(db, userId) {
+  const user = await db.get(
     `SELECT u.id, u.full_name, u.email, u.phone, u.is_active, u.role_id, r.name AS role_name,
             u.avatar_url, u.email_verified_at, u.phone_verified_at
      FROM users u
@@ -11,13 +11,13 @@ function loadUserAuth(db, userId) {
     [userId]
   );
   if (!user || !user.is_active) return null;
-  const perms = db.all(
+  const perms = (await db.all(
     `SELECT p.code
      FROM role_permissions rp
      JOIN permissions p ON p.id = rp.permission_id
      WHERE rp.role_id = ?`,
     [user.role_id]
-  ).map((p) => p.code);
+  )).map((p) => p.code);
 
   return {
     id: user.id,
@@ -41,7 +41,7 @@ function extractBearer(req) {
   return token.trim();
 }
 
-export function optionalAuth(ctx) {
+export async function optionalAuth(ctx) {
   const token = extractBearer(ctx.req);
   if (!token) {
     ctx.user = null;
@@ -52,24 +52,24 @@ export function optionalAuth(ctx) {
     ctx.user = null;
     return;
   }
-  ctx.user = loadUserAuth(ctx.db, payload.sub);
+  ctx.user = await loadUserAuth(ctx.db, payload.sub);
 }
 
-export function requireAuth(ctx) {
+export async function requireAuth(ctx) {
   const token = extractBearer(ctx.req);
   if (!token) throw unauthorized('Missing Bearer authorization token');
   const payload = verifyJwt(token, ctx.config.jwtSecret, { issuer: ctx.config.jwtIssuer });
   if (!payload || payload.typ !== 'access' || !payload.sub) {
     throw unauthorized('Invalid or expired access token', 'TOKEN_INVALID');
   }
-  const user = loadUserAuth(ctx.db, payload.sub);
+  const user = await loadUserAuth(ctx.db, payload.sub);
   if (!user) throw unauthorized('Account inactive or no longer exists', 'ACCOUNT_INACTIVE');
   ctx.user = user;
 }
 
 export function requireRoles(...allowedRoles) {
-  return (ctx) => {
-    requireAuth(ctx);
+  return async (ctx) => {
+    await requireAuth(ctx);
     if (!allowedRoles.includes(ctx.user.role)) {
       throw forbidden(`This endpoint requires one of roles: ${allowedRoles.join(', ')}`);
     }
@@ -77,8 +77,8 @@ export function requireRoles(...allowedRoles) {
 }
 
 export function requirePermission(permissionCode) {
-  return (ctx) => {
-    requireAuth(ctx);
+  return async (ctx) => {
+    await requireAuth(ctx);
     if (ctx.user.role === 'super_admin') return;
     if (!ctx.user.permissions.includes(permissionCode)) {
       throw forbidden(`Missing required permission: ${permissionCode}`);

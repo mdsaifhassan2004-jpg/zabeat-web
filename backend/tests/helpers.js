@@ -21,7 +21,7 @@ export async function createTestHarness(envOverrides = {}) {
     ...envOverrides,
   });
 
-  const app = createZabeatApp(config);
+  const app = await createZabeatApp(config);
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const { port } = app.server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -43,9 +43,9 @@ export async function createTestHarness(envOverrides = {}) {
     return { status: res.status, headers: res.headers, data };
   }
 
-  function createAdminAccount(email = 'admin@zabeat.test', password = 'AdminPassword123') {
+  async function createAdminAccount(email = 'admin@zabeat.test', password = 'AdminPassword123') {
     const id = randomId();
-    app.db.run(
+    await app.db.run(
       `INSERT INTO users (id, full_name, email, password_hash, role_id, is_active, email_verified_at)
        VALUES (?, 'Test Super Admin', ?, ?, 'role_super_admin', 1, ?)`,
       [id, email, hashPassword(password, config.scryptCost), new Date().toISOString()]
@@ -53,8 +53,10 @@ export async function createTestHarness(envOverrides = {}) {
     return { id, email, password };
   }
 
+  let nextPhone = 9000000001;
   async function registerAndToken({ fullName, email, phone, password = 'Password123', role = 'customer' }) {
-    const res = await req('POST', '/api/auth/register', { body: { fullName, email, phone, password, role } });
+    const resolvedPhone = phone ?? `+91${nextPhone++}`;
+    const res = await req('POST', '/api/auth/register', { body: { fullName, email, phone: resolvedPhone, password, role } });
     if (res.status !== 201) throw new Error(`register failed (${res.status}): ${JSON.stringify(res.data)}`);
     return { user: res.data.user, token: res.data.tokens.accessToken, refreshToken: res.data.tokens.refreshToken };
   }

@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
+
+import 'package:http/http.dart' as http;
 
 import '../core/config.dart';
 import '../models/models.dart';
+import 'token_storage.dart';
 
 class ApiException implements Exception {
   ApiException(this.statusCode, this.code, this.message);
@@ -15,15 +18,31 @@ class ApiException implements Exception {
 }
 
 class ApiClient {
-  ApiClient({String? baseUrl}) : baseUrl = baseUrl ?? ZabeatConfig.apiBaseUrl;
+  ApiClient({
+    String? baseUrl,
+    this.onAuthExpired,
+    http.Client? httpClient,
+    TokenStorage? tokenStorage,
+  })  : baseUrl = baseUrl ?? ZabeatConfig.apiBaseUrl,
+        _http = httpClient ?? http.Client(),
+        _storage = tokenStorage ?? TokenStorage();
 
   final String baseUrl;
+  final http.Client _http;
+  final TokenStorage _storage;
+  void Function()? onAuthExpired;
   AuthTokens? _tokens;
 
   AuthTokens? get tokens => _tokens;
 
+  Future<AuthTokens?> restoreTokens() async {
+    _tokens = await _storage.read();
+    return _tokens;
+  }
+
   void setTokens(AuthTokens? tokens) {
     _tokens = tokens;
+    unawaited(_storage.write(tokens));
   }
 
   Future<Map<String, dynamic>> request(
@@ -34,31 +53,38 @@ class ApiClient {
     bool retryOn401 = true,
   }) async {
     final Uri uri = Uri.parse('$baseUrl$path');
-    final HttpClient client = HttpClient()..connectionTimeout = ZabeatConfig.requestTimeout;
+    final Map<String, String> reqHeaders = <String, String>{
+      'Accept': 'application/json',
+      if (_tokens != null && _tokens!.accessToken.isNotEmpty)
+        'Authorization': 'Bearer ${_tokens!.accessToken}',
+      if (body != null) 'Content-Type': 'application/json; charset=utf-8',
+      ...?headers,
+    };
+
     try {
-      final HttpClientRequest req = await client.openUrl(method, uri);
-      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      if (_tokens != null && _tokens!.accessToken.isNotEmpty) {
-        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${_tokens!.accessToken}');
-      }
-      if (headers != null) {
-        headers.forEach(req.headers.set);
-      }
+      final http.Request req = http.Request(method.toUpperCase(), uri)
+        ..headers.addAll(reqHeaders);
       if (body != null) {
-        final String encoded = jsonEncode(body);
-        req.headers.contentType = ContentType.json;
-        req.add(utf8.encode(encoded));
+        req.body = jsonEncode(body);
       }
 
-      final HttpClientResponse res = await req.close().timeout(ZabeatConfig.requestTimeout);
-      final String raw = await res.transform(utf8.decoder).join();
+      final http.StreamedResponse streamed =
+          await _http.send(req).timeout(ZabeatConfig.requestTimeout);
+      final http.Response res =
+          await http.Response.fromStream(streamed).timeout(ZabeatConfig.requestTimeout);
+      final String raw = utf8.decode(res.bodyBytes);
       final Map<String, dynamic> decoded =
           raw.isEmpty ? <String, dynamic>{} : (jsonDecode(raw) as Map<String, dynamic>);
 
-      if (res.statusCode == 401 && retryOn401 && _tokens?.refreshToken.isNotEmpty == true && !path.startsWith('/api/auth/login')) {
-        final bool refreshed = await _tryRefresh();
-        if (refreshed) {
-          return request(method, path, body: body, headers: headers, retryOn401: false);
+      if (res.statusCode == 401 && retryOn401 && !path.startsWith('/api/auth/')) {
+        if (_tokens?.refreshToken.isNotEmpty == true) {
+          final bool refreshed = await _tryRefresh();
+          if (refreshed) {
+            return await request(method, path, body: body, headers: headers, retryOn401: false);
+          }
+        } else {
+          setTokens(null);
+          onAuthExpired?.call();
         }
       }
 
@@ -73,10 +99,8 @@ class ApiClient {
       return decoded;
     } on ApiException {
       rethrow;
-    } catch (e) {
+    } catch (_) {
       throw ApiException(0, 'NETWORK_ERROR', 'Unable to connect to Zabeat server ($baseUrl).');
-    } finally {
-      client.close(force: true);
     }
   }
 
@@ -88,10 +112,11 @@ class ApiClient {
         body: <String, dynamic>{'refreshToken': _tokens!.refreshToken},
         retryOn401: false,
       );
-      _tokens = AuthTokens.fromJson(res['tokens'] as Map<String, dynamic>);
+      setTokens(AuthTokens.fromJson(res['tokens'] as Map<String, dynamic>));
       return true;
     } catch (_) {
-      _tokens = null;
+      setTokens(null);
+      onAuthExpired?.call();
       return false;
     }
   }

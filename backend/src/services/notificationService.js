@@ -14,7 +14,7 @@ export async function notifyUser(db, providers, { userId, title, body, eventType
   } catch {
     pushStatus = 'failed';
   }
-  db.run(
+  await db.run(
     `INSERT INTO notifications (id, user_id, title, body, event_type, reference_type, reference_id, push_status, is_read)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
     [id, userId, title, body, eventType, referenceType, referenceId, pushStatus]
