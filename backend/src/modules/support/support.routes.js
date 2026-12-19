@@ -1,0 +1,88 @@
+import { randomId } from '../../utils/crypto.js';
+import { cleanString, optionalString, validateEnum } from '../../utils/validator.js';
+import { sendJson } from '../../utils/http.js';
+import { requireAuth } from '../../middleware/auth.js';
+import { getSetting } from '../../services/earningsService.js';
+
+export function registerSupportAndPublicRoutes(router) {
+  router.get('/api/health', (ctx) => {
+    sendJson(ctx.res, 200, {
+      status: 'ok',
+      service: 'zabeat-backend',
+      timestamp: new Date().toISOString(),
+      dbDialect: ctx.db.dialect,
+      integrations: {
+        payment: ctx.config.payment.provider,
+        sms: ctx.config.sms.provider,
+        push: ctx.config.push.provider,
+        maps: ctx.config.maps.provider,
+        storage: ctx.config.storageProvider,
+      },
+    });
+  });
+
+  router.get('/api/config/public', (ctx) => {
+    const { db, config } = ctx;
+    sendJson(ctx.res, 200, {
+      platformName: getSetting(db, 'platform_name', config.appName),
+      currency: getSetting(db, 'currency', config.payment.currency),
+      taxPercent: getSetting(db, 'tax_percent', config.defaults.taxPercent),
+      enabledPaymentMethods: getSetting(db, 'enabled_payment_methods', config.payment.enabledMethods),
+      onlinePaymentsConfigured: ctx.providers.payment.isOnlineConfigured(),
+      deliveryOtpRequired: getSetting(db, 'delivery_otp_required', true),
+      supportEmail: getSetting(db, 'support_email', ''),
+      supportPhone: getSetting(db, 'support_phone', ''),
+    });
+  });
+
+  router.get('/api/banners', (ctx) => {
+    const now = new Date().toISOString();
+    const banners = ctx.db.all(
+      `SELECT id, title, subtitle, image_url, cta_type, cta_value
+       FROM promotional_banners
+       WHERE is_active = 1 AND (starts_at IS NULL OR starts_at <= ?) AND (ends_at IS NULL OR ends_at >= ?)
+       ORDER BY sort_order ASC`,
+      [now, now]
+    );
+    sendJson(ctx.res, 200, { banners });
+  });
+
+  router.get('/api/coupons', (ctx) => {
+    const now = new Date().toISOString();
+    const coupons = ctx.db.all(
+      `SELECT id, code, title, description, discount_type, discount_value, min_order_amount, max_discount_amount, restaurant_id, ends_at
+       FROM coupons
+       WHERE is_active = 1 AND (starts_at IS NULL OR starts_at <= ?) AND (ends_at IS NULL OR ends_at >= ?)
+       ORDER BY created_at DESC`,
+      [now, now]
+    );
+    sendJson(ctx.res, 200, { coupons });
+  });
+
+  // Customer support tickets
+  router.get('/api/support/tickets', requireAuth, (ctx) => {
+    const tickets = ctx.db.all(
+      'SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
+      [ctx.user.id]
+    );
+    sendJson(ctx.res, 200, { tickets });
+  });
+
+  router.post('/api/support/tickets', requireAuth, (ctx) => {
+    const { body, db, user, res } = ctx;
+    const id = randomId();
+    db.run(
+      `INSERT INTO support_tickets (id, user_id, order_id, subject, message, status, priority)
+       VALUES (?, ?, ?, ?, ?, 'open', ?)`,
+      [
+        id,
+        user.id,
+        optionalString(body.orderId, { max: 100 }),
+        cleanString(body.subject, { min: 3, max: 150, field: 'subject' }),
+        cleanString(body.message, { min: 5, max: 2000, field: 'message' }),
+        validateEnum(body.priority || 'normal', ['low', 'normal', 'high', 'urgent'], 'priority'),
+      ]
+    );
+    sendJson(res, 201, { ticket: db.get('SELECT * FROM support_tickets WHERE id = ?', [id]) });
+  });
+}

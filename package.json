@@ -1,0 +1,18 @@
+{
+  "name": "zabeat-platform",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Zabeat — Halal Food Ordering & Delivery Platform monorepo",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "npm --prefix backend start",
+    "dev": "npm --prefix backend run dev",
+    "migrate": "npm --prefix backend run migrate",
+    "seed:system": "npm --prefix backend run seed:system",
+    "bootstrap:admin": "npm --prefix backend run bootstrap:admin",
+    "test": "npm --prefix backend test"
+  }
+}
