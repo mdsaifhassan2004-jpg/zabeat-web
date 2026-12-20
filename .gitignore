@@ -40,3 +40,7 @@ coverage/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local browser-saved files
+backend/(7) WhatsApp.html
+backend/(7) WhatsApp_files/
