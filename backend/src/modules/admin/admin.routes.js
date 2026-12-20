@@ -542,18 +542,26 @@ export function registerAdminRoutes(router) {
   router.patch('/api/admin/food-items/:id', requirePermission('catalog.manage'), async (ctx) => {
     const item = await ctx.db.get('SELECT * FROM food_items WHERE id = ?', [ctx.params.id]);
     if (!item) throw notFound('Food item not found');
+    const nextIsAvailable = ctx.body.isAvailable !== undefined ? (validateBoolean(ctx.body.isAvailable) ? 1 : 0) : item.is_available;
+    const nextHalalStatus = ctx.body.halalStatus !== undefined ? validateEnum(ctx.body.halalStatus, ['unverified', 'pending_review', 'verified', 'not_applicable', 'rejected'], 'halalStatus') : item.halal_status;
+    const nextHalalNotes = ctx.body.halalNotes !== undefined ? optionalString(ctx.body.halalNotes, { max: 300 }) : item.halal_notes;
+    const nextIsPopular = ctx.body.isPopular !== undefined ? (validateBoolean(ctx.body.isPopular) ? 1 : 0) : item.is_popular;
     await ctx.db.run(
       'UPDATE food_items SET is_available = ?, halal_status = ?, halal_notes = ?, is_popular = ?, updated_at = ? WHERE id = ?',
-      [
-        ctx.body.isAvailable !== undefined ? (validateBoolean(ctx.body.isAvailable) ? 1 : 0) : item.is_available,
-        ctx.body.halalStatus !== undefined ? validateEnum(ctx.body.halalStatus, ['unverified', 'pending_review', 'verified', 'not_applicable', 'rejected'], 'halalStatus') : item.halal_status,
-        ctx.body.halalNotes !== undefined ? optionalString(ctx.body.halalNotes, { max: 300 }) : item.halal_notes,
-        ctx.body.isPopular !== undefined ? (validateBoolean(ctx.body.isPopular) ? 1 : 0) : item.is_popular,
-        new Date().toISOString(),
-        ctx.params.id,
-      ]
+      [nextIsAvailable, nextHalalStatus, nextHalalNotes, nextIsPopular, new Date().toISOString(), ctx.params.id]
     );
-    await recordAudit(ctx.db, ctx, { action: 'food_item.moderated', targetType: 'food_item', targetId: ctx.params.id, metadata: ctx.body });
+    // BUG-009: Log only allow-listed validated fields instead of raw ctx.body.
+    await recordAudit(ctx.db, ctx, {
+      action: 'food_item.moderated',
+      targetType: 'food_item',
+      targetId: ctx.params.id,
+      metadata: {
+        isAvailable: Boolean(nextIsAvailable),
+        halalStatus: nextHalalStatus,
+        halalNotes: nextHalalNotes,
+        isPopular: Boolean(nextIsPopular),
+      },
+    });
     sendJson(ctx.res, 200, { item: await ctx.db.get('SELECT * FROM food_items WHERE id = ?', [ctx.params.id]) });
   });
 
@@ -674,9 +682,14 @@ export function registerAdminRoutes(router) {
     if (await db.get('SELECT id FROM coupons WHERE code = ?', [code])) throw conflict('Coupon code already exists');
     const discountType = validateEnum(body.discountType, ['percent', 'fixed'], 'discountType');
     const id = randomId();
+    const fundingSource = validateEnum(body.fundingSource || 'platform', ['platform', 'restaurant', 'shared'], 'fundingSource');
+    const firstOrderOnly = validateBoolean(body.firstOrderOnly, false) ? 1 : 0;
+    const budgetLimit = body.budgetLimit !== undefined && body.budgetLimit !== null
+      ? validateNumber(body.budgetLimit, { min: 1, max: 10000000 })
+      : null;
     await db.run(
-      `INSERT INTO coupons (id, code, title, description, discount_type, discount_value, min_order_amount, max_discount_amount, usage_limit_total, usage_limit_per_user, restaurant_id, starts_at, ends_at, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO coupons (id, code, title, description, discount_type, discount_value, min_order_amount, max_discount_amount, usage_limit_total, usage_limit_per_user, restaurant_id, starts_at, ends_at, is_active, funding_source, first_order_only, budget_limit)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id, code,
         cleanString(body.title, { min: 2, max: 120, field: 'title' }),
@@ -691,6 +704,9 @@ export function registerAdminRoutes(router) {
         optionalString(body.startsAt, { max: 40 }),
         optionalString(body.endsAt, { max: 40 }),
         validateBoolean(body.isActive, true) ? 1 : 0,
+        fundingSource,
+        firstOrderOnly,
+        budgetLimit,
       ]
     );
     await recordAudit(db, ctx, { action: 'coupon.created', targetType: 'coupon', targetId: id, metadata: { code } });
@@ -844,12 +860,28 @@ export function registerAdminRoutes(router) {
 
   router.get('/api/admin/audit-logs', requirePermission('audit.view'), async (ctx) => {
     const { page, limit, offset } = parsePagination(ctx.query, { maxLimit: 200, defaultLimit: 50 });
-    const total = (await ctx.db.get('SELECT COUNT(*) AS cnt FROM admin_audit_logs')).cnt;
+    const where = ['1=1'];
+    const params = [];
+    if (ctx.query.actorUserId) { where.push('al.actor_user_id = ?'); params.push(String(ctx.query.actorUserId)); }
+    if (ctx.query.actorRole) { where.push('al.actor_role = ?'); params.push(String(ctx.query.actorRole)); }
+    if (ctx.query.action) { where.push('al.action = ?'); params.push(String(ctx.query.action)); }
+    if (ctx.query.targetType) { where.push('al.target_type = ?'); params.push(String(ctx.query.targetType)); }
+    if (ctx.query.targetId) { where.push('al.target_id = ?'); params.push(String(ctx.query.targetId)); }
+    if (ctx.query.from) { where.push('al.created_at >= ?'); params.push(String(ctx.query.from)); }
+    if (ctx.query.to) { where.push('al.created_at <= ?'); params.push(String(ctx.query.to)); }
+    if (ctx.query.q) {
+      const like = `%${String(ctx.query.q).trim().toLowerCase()}%`;
+      where.push('(LOWER(al.action) LIKE ? OR LOWER(al.target_type) LIKE ? OR LOWER(al.metadata_json) LIKE ?)');
+      params.push(like, like, like);
+    }
+    const whereSql = where.join(' AND ');
+    const total = (await ctx.db.get(`SELECT COUNT(*) AS cnt FROM admin_audit_logs al WHERE ${whereSql}`, params)).cnt;
     const logs = (await ctx.db.all(
       `SELECT al.*, u.full_name AS actor_name, u.email AS actor_email
        FROM admin_audit_logs al LEFT JOIN users u ON u.id = al.actor_user_id
+       WHERE ${whereSql}
        ORDER BY al.created_at DESC LIMIT ? OFFSET ?`,
-      [limit, offset]
+      [...params, limit, offset]
     )).map((l) => ({ ...l, metadata: parseJsonSafe(l.metadata_json, {}) }));
     sendJson(ctx.res, 200, { logs, pagination: { page, limit, total } });
   });

@@ -4,12 +4,15 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { loadConfig } from '../src/config/env.js';
 import { createZabeatApp } from '../src/app.js';
+import { seedSystemData } from '../src/db/seedSystem.js';
 import { hashPassword, randomId } from '../src/utils/crypto.js';
 
 export async function createTestHarness(envOverrides = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zabeat-test-'));
+  const isPostgres = (envOverrides.DB_CLIENT || process.env.DB_CLIENT || 'sqlite').toLowerCase().startsWith('postgres');
   const config = loadConfig({
     NODE_ENV: 'test',
+    DB_CLIENT: isPostgres ? 'postgres' : 'sqlite',
     SQLITE_PATH: path.join(tmpDir, 'test.sqlite'),
     UPLOAD_DIR: path.join(tmpDir, 'uploads'),
     JWT_SECRET: crypto.randomBytes(32).toString('base64url'),
@@ -22,6 +25,17 @@ export async function createTestHarness(envOverrides = {}) {
   });
 
   const app = await createZabeatApp(config);
+  if (app.db.dialect === 'postgres') {
+    // Isolate each test run cleanly when executing sequentially against CI PostgreSQL 16.
+    const tables = await app.db.all(
+      "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename != 'schema_migrations'"
+    );
+    if (tables.length > 0) {
+      const quoted = tables.map((t) => `"public"."${t.tablename.replace(/"/g, '')}"`).join(', ');
+      await app.db.exec(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
+      await seedSystemData(app.db, config);
+    }
+  }
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const { port } = app.server.address();
   const baseUrl = `http://127.0.0.1:${port}`;

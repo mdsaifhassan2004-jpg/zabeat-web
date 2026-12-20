@@ -200,6 +200,14 @@ export function registerRestaurantRoutes(router) {
       [...params, limit, offset]
     );
 
+    if (query.q && String(query.q).trim().length >= 2) {
+      // Part 49: Non-fatal search query logging for conversion & zero-result analytics.
+      db.run(
+        'INSERT INTO search_events (id, user_id, query_text, city, results_count) VALUES (?, ?, ?, ?, ?)',
+        [randomId(), ctx.user?.id || null, String(query.q).trim().slice(0, 120), query.city ? String(query.city).trim().slice(0, 80) : null, total]
+      ).catch(() => {});
+    }
+
     const userLat = validateNumber(query.lat, { min: -90, max: 90, required: false });
     const userLng = validateNumber(query.lng, { min: -180, max: 180, required: false });
     const perKmFee = Number(await getSetting(db, 'per_km_delivery_fee', ctx.config.defaults.perKmDeliveryFee));
@@ -813,6 +821,64 @@ export async function assertRestaurantOrderable(db, restaurantId) {
   }
   if (!rest.is_accepting_orders) {
     throw badRequest('Restaurant is currently not accepting orders', 'RESTAURANT_CLOSED');
+  }
+
+  // Matrix / Operating Hours, Special Hours, Capacity & Temporary Closures enforcement
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const closure = await db.get(
+    'SELECT reason, ends_at FROM restaurant_closures WHERE restaurant_id = ? AND starts_at <= ? AND ends_at >= ? LIMIT 1',
+    [restaurantId, nowIso, nowIso]
+  );
+  if (closure) {
+    throw badRequest(`Restaurant is temporarily closed${closure.reason ? `: ${closure.reason}` : ''}`, 'RESTAURANT_TEMP_CLOSED');
+  }
+
+  // Part 19: Kitchen concurrent-order capacity throttle
+  if (rest.max_concurrent_orders !== null && rest.max_concurrent_orders !== undefined && Number(rest.max_concurrent_orders) > 0) {
+    const activeOrders = (await db.get(
+      "SELECT COUNT(*) AS c FROM orders WHERE restaurant_id = ? AND status IN ('pending', 'confirmed', 'preparing')",
+      [restaurantId]
+    )).c;
+    if (Number(activeOrders) >= Number(rest.max_concurrent_orders)) {
+      throw badRequest('Restaurant kitchen is temporarily at maximum capacity. Please try again shortly.', 'RESTAURANT_AT_CAPACITY');
+    }
+  }
+
+  // Part 19: Holiday / special-date hours override weekly schedule
+  const todayUtc = nowIso.slice(0, 10);
+  const hhmm = `${String(now.getUTCHours()).padStart(2, '0')}:${String(now.getUTCMinutes()).padStart(2, '0')}`;
+  const specialHour = await db.get(
+    'SELECT label, open_time, close_time, is_closed FROM restaurant_special_hours WHERE restaurant_id = ? AND special_date = ?',
+    [restaurantId, todayUtc]
+  );
+  if (specialHour) {
+    if (specialHour.is_closed) {
+      throw badRequest(`Restaurant is closed today${specialHour.label ? ` (${specialHour.label})` : ''}`, 'RESTAURANT_CLOSED_SPECIAL_HOURS');
+    }
+    if (specialHour.open_time <= specialHour.close_time && (hhmm < specialHour.open_time || hhmm > specialHour.close_time)) {
+      throw badRequest(`Restaurant is outside today's special hours (${specialHour.open_time}-${specialHour.close_time} UTC)`, 'RESTAURANT_CLOSED_SPECIAL_HOURS');
+    }
+    return rest;
+  }
+
+  const hasHours = (await db.get('SELECT COUNT(*) AS c FROM restaurant_operating_hours WHERE restaurant_id = ?', [restaurantId])).c;
+  if (hasHours > 0) {
+    const dow = now.getUTCDay();
+    const hourRow = await db.get(
+      'SELECT open_time, close_time, is_closed FROM restaurant_operating_hours WHERE restaurant_id = ? AND day_of_week = ?',
+      [restaurantId, dow]
+    );
+    if (hourRow) {
+      if (hourRow.is_closed) {
+        throw badRequest('Restaurant is closed today', 'RESTAURANT_CLOSED_SCHEDULE');
+      }
+      if (hourRow.open_time <= hourRow.close_time) {
+        if (hhmm < hourRow.open_time || hhmm > hourRow.close_time) {
+          throw badRequest(`Restaurant is outside operating hours (${hourRow.open_time}-${hourRow.close_time} UTC)`, 'RESTAURANT_CLOSED_SCHEDULE');
+        }
+      }
+    }
   }
   return rest;
 }

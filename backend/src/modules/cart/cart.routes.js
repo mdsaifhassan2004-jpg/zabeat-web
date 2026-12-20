@@ -4,6 +4,7 @@ import { cleanString, validateNumber, parseJsonSafe } from '../../utils/validato
 import { sendJson } from '../../utils/http.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { getSetting } from '../../services/earningsService.js';
+import { computeDeliveryFee } from '../../services/pricingService.js';
 
 export async function evaluateCoupon(db, { code, userId, restaurantId, subtotal }) {
   if (!code) return { coupon: null, discount: 0 };
@@ -30,6 +31,15 @@ export async function evaluateCoupon(db, { code, userId, restaurantId, subtotal 
   if (userUses >= coupon.usage_limit_per_user) {
     throw badRequest('You have already reached the usage limit for this coupon', 'COUPON_USER_LIMIT');
   }
+  if (coupon.first_order_only) {
+    const priorOrders = (await db.get(
+      "SELECT COUNT(*) AS cnt FROM orders WHERE customer_user_id = ? AND status != 'cancelled'",
+      [userId]
+    )).cnt;
+    if (priorOrders > 0) {
+      throw badRequest('This coupon is valid only for your first order', 'COUPON_FIRST_ORDER_ONLY');
+    }
+  }
 
   let discount = coupon.discount_type === 'percent'
     ? subtotal * (Number(coupon.discount_value) / 100)
@@ -38,6 +48,9 @@ export async function evaluateCoupon(db, { code, userId, restaurantId, subtotal 
     discount = Math.min(discount, Number(coupon.max_discount_amount));
   }
   discount = roundMoney(Math.min(discount, subtotal));
+  if (coupon.budget_limit !== null && roundMoney(Number(coupon.budget_used || 0) + discount) > Number(coupon.budget_limit)) {
+    throw badRequest('This promotion budget has been exhausted', 'COUPON_BUDGET_EXHAUSTED');
+  }
   return { coupon, discount };
 }
 
@@ -91,6 +104,10 @@ export async function buildCartSummary(db, config, providers, userId, addressId 
       foodItemId: row.food_item_id,
       name: row.item_name,
       unitPrice: Number(row.unit_price),
+      snapshotUnitPrice: row.unit_price_snapshot !== null && row.unit_price_snapshot !== undefined ? Number(row.unit_price_snapshot) : Number(row.unit_price),
+      priceChanged: row.unit_price_snapshot !== null && row.unit_price_snapshot !== undefined
+        ? Math.abs(Number(row.unit_price_snapshot) - Number(row.unit_price)) > 0.01
+        : false,
       customizationTotal: roundMoney(customizationTotal),
       lineTotal,
       quantity: row.quantity,
@@ -132,6 +149,7 @@ export async function buildCartSummary(db, config, providers, userId, addressId 
 
   let couponResult = { coupon: null, discount: 0 };
   let couponError = null;
+  let couponErrorCode = null;
   if (cart.coupon_code && restaurant && subtotal > 0) {
     try {
       couponResult = await evaluateCoupon(db, {
@@ -142,13 +160,15 @@ export async function buildCartSummary(db, config, providers, userId, addressId 
       });
     } catch (err) {
       couponError = err.message;
+      couponErrorCode = err.code || 'COUPON_INVALID';
     }
   }
 
   const baseFee = restaurant ? Number(restaurant.base_delivery_fee) : 0;
-  const deliveryFee = items.length === 0
-    ? 0
-    : roundMoney(baseFee + (distanceKm !== null ? Math.max(0, distanceKm - 2) * perKmFee : 0));
+  const feeBreakdown = items.length === 0
+    ? { deliveryFee: 0, appliedRule: 'empty_cart', surchargeComponent: 0, appliedSurcharges: [] }
+    : await computeDeliveryFee(db, { baseFee, perKmFee, distanceKm, subtotal });
+  const deliveryFee = feeBreakdown.deliveryFee;
   const taxableAmount = Math.max(0, subtotal - couponResult.discount);
   const taxAmount = roundMoney(taxableAmount * (taxPercent / 100));
   const totalAmount = roundMoney(Math.max(0, taxableAmount + taxAmount + deliveryFee));
@@ -159,6 +179,7 @@ export async function buildCartSummary(db, config, providers, userId, addressId 
     items,
     couponCode: couponResult.coupon ? couponResult.coupon.code : cart.coupon_code,
     couponError,
+    couponErrorCode,
     pricing: {
       currency: await getSetting(db, 'currency', config.payment.currency),
       subtotal,
@@ -166,6 +187,8 @@ export async function buildCartSummary(db, config, providers, userId, addressId 
       taxPercent,
       taxAmount,
       deliveryFee,
+      deliveryFeeRule: feeBreakdown.appliedRule,
+      deliverySurcharge: feeBreakdown.surchargeComponent || 0,
       totalAmount,
       distanceKm,
       estimatedDeliveryMin,
@@ -227,9 +250,9 @@ export function registerCartRoutes(router) {
       }
 
       await db.run(
-        `INSERT INTO cart_items (id, cart_id, food_item_id, quantity, selected_customizations_json, special_instructions)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [randomId(), cart.id, foodItemId, quantity, JSON.stringify(customizationIds), specialInstructions]
+        `INSERT INTO cart_items (id, cart_id, food_item_id, quantity, selected_customizations_json, special_instructions, unit_price_snapshot)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [randomId(), cart.id, foodItemId, quantity, JSON.stringify(customizationIds), specialInstructions, Number(item.price)]
       );
     });
 
@@ -308,5 +331,58 @@ export function registerCartRoutes(router) {
     });
     await db.run('UPDATE carts SET coupon_code = ?, updated_at = ? WHERE id = ?', [code, new Date().toISOString(), cart.id]);
     sendJson(res, 200, { cart: await buildCartSummary(db, config, providers, user.id) });
+  });
+
+  // Part 22: Guest cart merge after login
+  router.post('/api/cart/merge', requireAuth, async (ctx) => {
+    const { body, db, config, providers, user, res } = ctx;
+    const guestItems = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
+    if (guestItems.length === 0) {
+      sendJson(res, 200, { cart: await buildCartSummary(db, config, providers, user.id), mergedCount: 0, skipped: [] });
+      return;
+    }
+
+    let mergedCount = 0;
+    const skipped = [];
+    await db.transaction(async () => {
+      let cart = await db.get('SELECT * FROM carts WHERE user_id = ?', [user.id]);
+      if (!cart) {
+        const cid = randomId();
+        await db.run('INSERT INTO carts (id, user_id) VALUES (?, ?)', [cid, user.id]);
+        cart = await db.get('SELECT * FROM carts WHERE id = ?', [cid]);
+      }
+      for (const entry of guestItems) {
+        const foodItemId = String(entry?.foodItemId || '').trim();
+        const qty = Math.min(50, Math.max(1, Number.parseInt(entry?.quantity, 10) || 1));
+        if (!foodItemId) { skipped.push({ foodItemId, reason: 'INVALID_ID' }); continue; }
+        const item = await db.get(
+          `SELECT fi.id, fi.restaurant_id, fi.price, fi.is_available, r.approval_status, r.is_active
+           FROM food_items fi JOIN restaurants r ON r.id = fi.restaurant_id WHERE fi.id = ?`,
+          [foodItemId]
+        );
+        if (!item || !item.is_active || item.approval_status !== 'approved' || !item.is_available) {
+          skipped.push({ foodItemId, reason: 'UNAVAILABLE' });
+          continue;
+        }
+        if (cart.restaurant_id && cart.restaurant_id !== item.restaurant_id) {
+          skipped.push({ foodItemId, reason: 'DIFFERENT_RESTAURANT' });
+          continue;
+        }
+        if (!cart.restaurant_id) {
+          await db.run('UPDATE carts SET restaurant_id = ?, updated_at = ? WHERE id = ?', [item.restaurant_id, new Date().toISOString(), cart.id]);
+          cart.restaurant_id = item.restaurant_id;
+        }
+        const customIds = Array.isArray(entry?.customizationIds) ? entry.customizationIds.map(String).slice(0, 20) : [];
+        const instructions = cleanString(entry?.specialInstructions || '', { max: 300 });
+        await db.run(
+          `INSERT INTO cart_items (id, cart_id, food_item_id, quantity, selected_customizations_json, special_instructions, unit_price_snapshot)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [randomId(), cart.id, item.id, qty, JSON.stringify(customIds), instructions, Number(item.price)]
+        );
+        mergedCount++;
+      }
+    });
+
+    sendJson(res, 200, { cart: await buildCartSummary(db, config, providers, user.id), mergedCount, skipped });
   });
 }

@@ -41,7 +41,7 @@ async function issueTokenPair(db, config, user, req) {
   await db.run(
     `INSERT INTO refresh_tokens (id, user_id, token_hash, user_agent, ip_address, expires_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
-    [randomId(), user.id, refreshHash, String(req.headers['user-agent'] || '').slice(0, 250), getClientIp(req), expiresAt]
+    [randomId(), user.id, refreshHash, String(req.headers['user-agent'] || '').slice(0, 250), getClientIp(req, config?.trustProxyHops ?? 0), expiresAt]
   );
 
   return {
@@ -117,11 +117,22 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
         await db.run('INSERT INTO customer_profiles (user_id) VALUES (?)', [userId]);
         await db.run('INSERT INTO carts (id, user_id) VALUES (?, ?)', [randomId(), userId]);
       }
-      await recordAudit(db, { req, user: { id: userId, role: roleName } }, {
+      // Part 46: Lightweight acquisition attribution capture (optional fields only)
+      const utmSource = optionalString(body.utmSource, { max: 80 });
+      const utmMedium = optionalString(body.utmMedium, { max: 80 });
+      const utmCampaign = optionalString(body.utmCampaign, { max: 120 });
+      const referralCode = optionalString(body.referralCode, { max: 60 });
+      const channel = utmSource || (referralCode ? 'referral' : 'direct');
+      await db.run(
+        `INSERT INTO acquisition_events (id, user_id, channel, utm_source, utm_medium, utm_campaign, referral_code)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [randomId(), userId, channel, utmSource, utmMedium, utmCampaign, referralCode]
+      );
+      await recordAudit(db, { req, config, requestId: ctx.requestId, user: { id: userId, role: roleName } }, {
         action: 'auth.registered',
         targetType: 'user',
         targetId: userId,
-        metadata: { role: roleName },
+        metadata: { role: roleName, channel },
       });
     });
 
@@ -157,15 +168,42 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
       ? await db.get('SELECT * FROM users WHERE email = ?', [normalizedEmail])
       : await db.get('SELECT * FROM users WHERE phone = ?', [normalizedPhone]);
 
+    const nowMs = Date.now();
+    if (row && row.locked_until && new Date(row.locked_until).getTime() > nowMs) {
+      const retryMinutes = Math.max(1, Math.ceil((new Date(row.locked_until).getTime() - nowMs) / 60_000));
+      throw tooManyRequests(`Account temporarily locked due to repeated failed logins. Try again in ${retryMinutes} minute(s).`);
+    }
+
     if (!row || !verifyPassword(password, row.password_hash)) {
+      if (row) {
+        const nextAttempts = Number(row.failed_login_attempts || 0) + 1;
+        const maxAttempts = config.loginLockoutMaxAttempts || 5;
+        const lockMinutes = config.loginLockoutMinutes || 15;
+        const lockedUntil = nextAttempts >= maxAttempts
+          ? new Date(nowMs + lockMinutes * 60_000).toISOString()
+          : null;
+        await db.run(
+          'UPDATE users SET failed_login_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?',
+          [nextAttempts, lockedUntil, new Date(nowMs).toISOString(), row.id]
+        );
+        await recordAudit(db, { req, config, requestId: ctx.requestId, user: { id: row.id, role: 'unknown' } }, {
+          action: lockedUntil ? 'auth.account_locked' : 'auth.login_failed',
+          targetType: 'user',
+          targetId: row.id,
+          metadata: { attempts: nextAttempts, locked: Boolean(lockedUntil) },
+        });
+      }
       throw unauthorized('Invalid credentials', 'INVALID_CREDENTIALS');
     }
     if (!row.is_active) {
       throw unauthorized('This account has been deactivated. Contact support.', 'ACCOUNT_DEACTIVATED');
     }
 
-    const now = new Date().toISOString();
-    await db.run('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?', [now, now, row.id]);
+    const now = new Date(nowMs).toISOString();
+    await db.run(
+      'UPDATE users SET last_login_at = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?',
+      [now, now, row.id]
+    );
 
     const user = await serializeUser(db, row.id);
     const tokens = await issueTokenPair(db, config, user, req);
@@ -195,13 +233,18 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
         [randomId(), user?.id || null, destination, purpose, codeHash, config.sms.otpMaxAttempts, expiresAt]
       );
 
-      await providers.sms.sendOtp({ destination, code, purpose });
+      if (destination.includes('@') && providers.email) {
+        await providers.email.sendOtp({ destination, code, purpose });
+      } else {
+        await providers.sms.sendOtp({ destination, code, purpose });
+      }
     }
 
     sendJson(res, 200, {
       message: 'If the destination is eligible, a verification code has been dispatched.',
       expiresInSeconds: config.sms.otpTtlSeconds,
-      smsProviderConfigured: config.sms.provider !== 'unconfigured',
+      smsProviderConfigured: providers.sms.isConfigured ? providers.sms.isConfigured() : config.sms.provider !== 'unconfigured',
+      emailProviderConfigured: providers.email?.isConfigured ? providers.email.isConfigured() : false,
     });
   });
 
@@ -442,14 +485,22 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
     const updates = [];
     const params = [];
 
+    const currentRow = (body.fullName !== undefined || body.email !== undefined || body.phone !== undefined)
+      ? await db.get('SELECT full_name, email, phone FROM users WHERE id = ?', [user.id])
+      : null;
+    const historyEntries = [];
+
     if (body.fullName !== undefined) {
+      const nextName = cleanString(body.fullName, { min: 2, max: 120, field: 'fullName' });
+      if (nextName !== currentRow.full_name) historyEntries.push(['full_name', currentRow.full_name, nextName]);
       updates.push('full_name = ?');
-      params.push(cleanString(body.fullName, { min: 2, max: 120, field: 'fullName' }));
+      params.push(nextName);
     }
     if (body.avatarUrl !== undefined) {
       updates.push('avatar_url = ?');
       params.push(optionalString(body.avatarUrl, { max: 500, field: 'avatarUrl' }));
     }
+
     if (body.email !== undefined) {
       const email = validateEmail(body.email);
       if (email) {
@@ -458,6 +509,10 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
       }
       updates.push('email = ?');
       params.push(email);
+      if (email !== currentRow.email) {
+        updates.push('email_verified_at = NULL');
+        historyEntries.push(['email', currentRow.email, email]);
+      }
     }
     if (body.phone !== undefined) {
       const phone = validatePhone(body.phone);
@@ -467,12 +522,22 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
       }
       updates.push('phone = ?');
       params.push(phone);
+      if (phone !== currentRow.phone) {
+        updates.push('phone_verified_at = NULL');
+        historyEntries.push(['phone', currentRow.phone, phone]);
+      }
     }
 
     if (updates.length > 0) {
       updates.push('updated_at = ?');
       params.push(new Date().toISOString(), user.id);
       await db.run(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
+      for (const [fieldName, oldVal, newVal] of historyEntries) {
+        await db.run(
+          'INSERT INTO profile_change_history (id, user_id, field_name, old_value, new_value) VALUES (?, ?, ?, ?, ?)',
+          [randomId(), user.id, fieldName, oldVal, newVal]
+        );
+      }
     }
 
     if (body.preferredCuisine !== undefined || body.dietaryNotes !== undefined || body.marketingOptIn !== undefined) {

@@ -23,6 +23,10 @@ import {
 } from '../../services/earningsService.js';
 import { notifyUser } from '../../services/notificationService.js';
 import { recordAudit } from '../../services/auditService.js';
+import { enqueueOutboxEvent } from '../../services/outboxService.js';
+import { evaluateServiceability } from '../../services/pricingService.js';
+import { postBalancedJournal } from '../../services/ledgerService.js';
+import { applyLoyaltyDelta } from '../engagement/engagement.routes.js';
 
 export const orderEventBus = new EventEmitter();
 orderEventBus.setMaxListeners(200);
@@ -92,6 +96,33 @@ export async function transitionOrderStatus(db, config, providers, ctx, { orderI
         await db.run("UPDATE payments SET status = 'succeeded', verified_server_side = 1, paid_at = ?, updated_at = ? WHERE order_id = ?", [
           now, now, order.id,
         ]);
+        const codPay = await db.get('SELECT id FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1', [order.id]);
+        await db.run(
+          `INSERT INTO cod_collections (id, order_id, payment_id, delivery_partner_id, expected_amount, collected_amount, status, collected_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'collected', ?)
+           ON CONFLICT (order_id) DO NOTHING`,
+          [randomId(), order.id, codPay?.id || null, order.delivery_partner_id || null, order.total_amount, order.total_amount, now]
+        );
+        const total = roundMoney(Number(order.total_amount));
+        const tax = roundMoney(Math.max(0, Number(order.tax_amount || 0)));
+        const comm = roundMoney(Math.max(0, Number(order.commission_amount || 0)));
+        const deliv = roundMoney(Math.max(0, Number(order.delivery_fee || 0)));
+        const restPayable = roundMoney(Math.max(0, total - tax - comm - deliv));
+        if (total > 0) {
+          const entries = [{ accountCode: '1020', debit: total, credit: 0, counterpartyType: 'delivery_partner', counterpartyId: order.delivery_partner_id || null }];
+          if (restPayable > 0) entries.push({ accountCode: '2010', debit: 0, credit: restPayable, counterpartyType: 'restaurant', counterpartyId: order.restaurant_id });
+          if (tax > 0) entries.push({ accountCode: '2030', debit: 0, credit: tax });
+          if (comm > 0) entries.push({ accountCode: '4010', debit: 0, credit: comm });
+          if (deliv > 0) entries.push({ accountCode: '4020', debit: 0, credit: deliv });
+          await postBalancedJournal(db, {
+            sourceModule: 'cod_delivery',
+            sourceReferenceId: order.id,
+            journalType: 'cod_payment_collected',
+            description: `COD collected on delivery of ${order.order_number}`,
+            currency: order.currency || 'INR',
+            entries,
+          });
+        }
       }
       await db.run("UPDATE delivery_assignments SET status = 'delivered', delivered_at = ?, updated_at = ? WHERE order_id = ? AND status IN ('accepted', 'picked_up', 'out_for_delivery')", [
         now, now, order.id,
@@ -115,6 +146,18 @@ export async function transitionOrderStatus(db, config, providers, ctx, { orderI
     if (toStatus === 'delivered') {
       const updatedOrder = await db.get('SELECT * FROM orders WHERE id = ?', [order.id]);
       await recordDeliveredEarnings(db, updatedOrder);
+      const ptsPer100 = Number(await getSetting(db, 'loyalty_points_per_100', 10));
+      const earnPts = Math.floor((Number(updatedOrder.total_amount || 0) / 100) * ptsPer100);
+      if (earnPts > 0) {
+        await applyLoyaltyDelta(db, {
+          userId: updatedOrder.customer_user_id,
+          entryType: 'earn',
+          pointsDelta: earnPts,
+          referenceType: 'order',
+          referenceId: updatedOrder.id,
+          reason: `Points earned on delivered order ${updatedOrder.order_number}`,
+        });
+      }
     }
 
     if (role === 'admin' || role === 'super_admin') {
@@ -250,6 +293,23 @@ export function registerOrderRoutes(router) {
       throw badRequest('Delivery is currently unavailable for this restaurant', 'DELIVERY_UNAVAILABLE');
     }
 
+    // Part 24: Optional strict serviceability check (controlled by enforce_service_areas setting)
+    const enforceServiceAreas = Boolean(await getSetting(db, 'enforce_service_areas', false));
+    if (enforceServiceAreas) {
+      const svc = await evaluateServiceability(db, {
+        userId: user.id,
+        restaurantId: restaurant.id,
+        city: address.city,
+        state: address.state,
+        postalCode: address.postal_code,
+        distanceKm: cartSummary.pricing.distanceKm,
+        strictMode: true,
+      });
+      if (!svc.serviceable) {
+        throw badRequest(svc.message, svc.reasonCode);
+      }
+    }
+
     const unavailableItems = cartSummary.items.filter((i) => !i.isAvailable);
     if (unavailableItems.length > 0) {
       throw badRequest(`Some items are no longer available: ${unavailableItems.map((i) => i.name).join(', ')}`, 'ITEMS_UNAVAILABLE');
@@ -257,6 +317,11 @@ export function registerOrderRoutes(router) {
 
     if (cartSummary.pricing.subtotal < Number(restaurant.min_order_amount)) {
       throw badRequest(`Minimum order amount is ${restaurant.min_order_amount}`, 'MIN_ORDER_NOT_MET');
+    }
+
+    // Never silently drop an applied coupon and charge full price without consent.
+    if (cartSummary.couponCode && cartSummary.couponError) {
+      throw conflict(cartSummary.couponError, cartSummary.couponErrorCode || 'COUPON_INVALID');
     }
 
     // Check online payment provider BEFORE committing order so cart isn't cleared on unconfigured gateway.
@@ -271,7 +336,7 @@ export function registerOrderRoutes(router) {
     });
 
     const commissionRate = await getEffectiveCommissionPercent(db, restaurant);
-    const couponCheck = cartSummary.couponCode && !cartSummary.couponError
+    const couponCheck = cartSummary.couponCode
       ? await evaluateCoupon(db, {
           code: cartSummary.couponCode,
           userId: user.id,
@@ -313,14 +378,15 @@ export function registerOrderRoutes(router) {
           id, order_number, customer_user_id, restaurant_id, address_snapshot_json,
           status, payment_method, payment_status, currency,
           subtotal_amount, tax_amount, delivery_fee, discount_amount, total_amount,
-          commission_rate, commission_amount, coupon_id, coupon_code,
+          commission_rate, commission_amount, coupon_id, coupon_code, discount_funding_source,
           special_instructions, estimated_delivery_min, estimated_arrival_at, distance_km, idempotency_key
-        ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           orderId, orderNumber, user.id, restaurant.id, JSON.stringify(addressSnapshot),
           paymentMethod, initialPaymentStatus, cartSummary.pricing.currency,
           cartSummary.pricing.subtotal, taxAmount, deliveryFee, couponCheck.discount, totalAmount,
           commissionRate, commissionAmount, couponCheck.coupon?.id || null, couponCheck.coupon?.code || null,
+          couponCheck.coupon?.funding_source || null,
           specialInstructions, estimatedDeliveryMin, estimatedArrivalAt, cartSummary.pricing.distanceKm, idempotencyKey,
         ]
       );
@@ -347,11 +413,34 @@ export function registerOrderRoutes(router) {
       );
 
       if (couponCheck.coupon) {
+        // BUG-003: Atomically increment used_count first to serialize concurrent redemptions
+        // (acquires row lock on PostgreSQL and runs under BEGIN IMMEDIATE on SQLite).
+        const nowIso = new Date().toISOString();
+        const claim = await db.run(
+          `UPDATE coupons
+           SET used_count = used_count + 1, budget_used = budget_used + ?
+           WHERE id = ?
+             AND is_active = 1
+             AND (starts_at IS NULL OR starts_at <= ?)
+             AND (ends_at IS NULL OR ends_at >= ?)
+             AND (usage_limit_total IS NULL OR used_count < usage_limit_total)
+             AND (budget_limit IS NULL OR budget_used + ? <= budget_limit)`,
+          [couponCheck.discount, couponCheck.coupon.id, nowIso, nowIso, couponCheck.discount]
+        );
+        if (claim.changes === 0) {
+          throw conflict('Coupon usage limit has been reached or coupon is no longer active', 'COUPON_EXHAUSTED');
+        }
+        const userUses = (await db.get(
+          'SELECT COUNT(*) AS cnt FROM coupon_redemptions WHERE coupon_id = ? AND user_id = ?',
+          [couponCheck.coupon.id, user.id]
+        )).cnt;
+        if (userUses >= couponCheck.coupon.usage_limit_per_user) {
+          throw conflict('You have already reached the usage limit for this coupon', 'COUPON_USER_LIMIT');
+        }
         await db.run(
           'INSERT INTO coupon_redemptions (id, coupon_id, user_id, order_id, discount_amount) VALUES (?, ?, ?, ?, ?)',
           [randomId(), couponCheck.coupon.id, user.id, orderId, couponCheck.discount]
         );
-        await db.run('UPDATE coupons SET used_count = used_count + 1 WHERE id = ?', [couponCheck.coupon.id]);
       }
 
       await db.run(
@@ -371,24 +460,48 @@ export function registerOrderRoutes(router) {
       await db.run('UPDATE carts SET restaurant_id = NULL, coupon_code = NULL, updated_at = ? WHERE id = ?', [
         new Date().toISOString(), cartSummary.id,
       ]);
+
+      // Part 62: Transactional outbox event for async workers / n8n webhooks.
+      await enqueueOutboxEvent(db, {
+        eventType: 'order.placed',
+        aggregateType: 'order',
+        aggregateId: orderId,
+        payload: {
+          orderId,
+          orderNumber,
+          restaurantId: restaurant.id,
+          totalAmount,
+          currency: cartSummary.pricing.currency,
+          paymentMethod,
+        },
+      });
     });
 
-    await notifyUser(db, providers, {
-      userId: user.id,
-      title: `Order ${orderNumber} placed`,
-      body: `We sent your order to ${restaurant.name}. Total: ${cartSummary.pricing.currency} ${totalAmount.toFixed(2)}.`,
-      eventType: 'order_placed',
-      referenceType: 'order',
-      referenceId: orderId,
-    });
-    await notifyUser(db, providers, {
-      userId: restaurant.owner_user_id,
-      title: `New order ${orderNumber}`,
-      body: `${cartSummary.items.length} item(s) — ${cartSummary.pricing.currency} ${totalAmount.toFixed(2)}`,
-      eventType: 'order_received',
-      referenceType: 'order',
-      referenceId: orderId,
-    });
+    // BUG-007: Post-commit notifications are non-fatal so committed orders always return 201.
+    try {
+      await notifyUser(db, providers, {
+        userId: user.id,
+        title: `Order ${orderNumber} placed`,
+        body: `We sent your order to ${restaurant.name}. Total: ${cartSummary.pricing.currency} ${totalAmount.toFixed(2)}.`,
+        eventType: 'order_placed',
+        referenceType: 'order',
+        referenceId: orderId,
+      });
+    } catch (err) {
+      ctx.logger?.warn('order.notify_failed', { orderId, eventType: 'order_placed', message: err?.message });
+    }
+    try {
+      await notifyUser(db, providers, {
+        userId: restaurant.owner_user_id,
+        title: `New order ${orderNumber}`,
+        body: `${cartSummary.items.length} item(s) — ${cartSummary.pricing.currency} ${totalAmount.toFixed(2)}`,
+        eventType: 'order_received',
+        referenceType: 'order',
+        referenceId: orderId,
+      });
+    } catch (err) {
+      ctx.logger?.warn('order.notify_failed', { orderId, eventType: 'order_received', message: err?.message });
+    }
 
     const created = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
     sendJson(res, 201, {

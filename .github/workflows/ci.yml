@@ -1,0 +1,111 @@
+name: Zabeat CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-sqlite:
+    name: Backend Tests (SQLite) & Admin Panel Syntax
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Dependency security audit
+        run: npm audit --audit-level=high
+      - name: Run backend tests (SQLite)
+        env:
+          DB_CLIENT: sqlite
+          NODE_ENV: test
+        run: npm test
+      - name: Syntax-check Admin, Restaurant & Delivery web portal JS
+        working-directory: .
+        run: |
+          find admin-panel/src -name '*.js' -print0 | xargs -0 -n1 node --check
+
+  backend-postgres:
+    name: Backend Migrations & Tests (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: zabeat_test
+          POSTGRES_PASSWORD: zabeat_ci_ephemeral_password
+          POSTGRES_DB: zabeat_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U zabeat_test -d zabeat_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      NODE_ENV: test
+      DB_CLIENT: postgres
+      DB_SSL: 'false'
+      DATABASE_URL: postgresql://zabeat_test:zabeat_ci_ephemeral_password@127.0.0.1:5432/zabeat_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Ensure Supabase-compatible roles exist for RLS migration
+        run: |
+          node -e "
+            import('pg').then(async ({ default: pg }) => {
+              const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+              await client.connect();
+              await client.query(\`DO \$\$ BEGIN
+                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
+                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
+              END \$\$;\`);
+              await client.end();
+            });
+          "
+      - name: Run PostgreSQL migrations & system seed
+        run: |
+          npm run migrate
+          npm run seed:system
+      - name: Run backend tests sequentially against PostgreSQL 16
+        run: node --test --test-concurrency=1 tests/*.test.js
+
+  flutter-customer-app:
+    name: Flutter Analyze & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: customer_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Get Flutter packages
+        run: flutter pub get
+      - name: Analyze Dart code (fail on errors/warnings, allow SDK deprecation infos)
+        run: flutter analyze --no-fatal-infos
+      - name: Run Flutter unit & widget tests
+        run: flutter test

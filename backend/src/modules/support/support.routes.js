@@ -5,10 +5,19 @@ import { requireAuth } from '../../middleware/auth.js';
 import { getSetting } from '../../services/earningsService.js';
 
 export function registerSupportAndPublicRoutes(router) {
-  router.get('/api/health', (ctx) => {
-    sendJson(ctx.res, 200, {
-      status: 'ok',
+  router.get('/api/health', async (ctx) => {
+    let dbOk = false;
+    try {
+      await ctx.db.get('SELECT 1 AS ok');
+      dbOk = true;
+    } catch {
+      dbOk = false;
+    }
+    const statusCode = dbOk ? 200 : 503;
+    sendJson(ctx.res, statusCode, {
+      status: dbOk ? 'ok' : 'degraded',
       service: 'zabeat-backend',
+      database: dbOk ? 'ok' : 'unreachable',
       timestamp: new Date().toISOString(),
       dbDialect: ctx.db.dialect,
       integrations: {
@@ -22,7 +31,26 @@ export function registerSupportAndPublicRoutes(router) {
   });
 
   router.get('/api/config/public', async (ctx) => {
-    const { db, config } = ctx;
+    const { db, config, query } = ctx;
+    const city = String(query.city || '').trim().toLowerCase();
+    const rawFlags = await db.all('SELECT key, is_enabled, scope, allowed_cities_json FROM feature_flags');
+    const featureFlags = {};
+    for (const f of rawFlags) {
+      let active = Boolean(f.is_enabled);
+      if (active && f.scope === 'city') {
+        if (!city) {
+          active = false;
+        } else {
+          try {
+            const allowed = JSON.parse(f.allowed_cities_json || '[]').map((c) => String(c).toLowerCase());
+            active = allowed.includes(city);
+          } catch {
+            active = false;
+          }
+        }
+      }
+      featureFlags[f.key] = active;
+    }
     sendJson(ctx.res, 200, {
       platformName: await getSetting(db, 'platform_name', config.appName),
       currency: await getSetting(db, 'currency', config.payment.currency),
@@ -32,6 +60,8 @@ export function registerSupportAndPublicRoutes(router) {
       deliveryOtpRequired: await getSetting(db, 'delivery_otp_required', true),
       supportEmail: await getSetting(db, 'support_email', ''),
       supportPhone: await getSetting(db, 'support_phone', ''),
+      maintenanceMode: Boolean(await getSetting(db, 'maintenance_mode', false)),
+      featureFlags,
     });
   });
 

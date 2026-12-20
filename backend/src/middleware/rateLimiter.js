@@ -16,7 +16,7 @@ export function createRateLimiter({ maxRequests, windowMs, keyPrefix = 'global' 
   if (typeof timer.unref === 'function') timer.unref();
 
   return (ctx) => {
-    const key = `${keyPrefix}:${getClientIp(ctx.req)}`;
+    const key = `${keyPrefix}:${getClientIp(ctx.req, ctx.config?.trustProxyHops ?? 0)}`;
     const now = Date.now();
     let entry = buckets.get(key);
     if (!entry || now - entry.windowStart >= windowMs) {

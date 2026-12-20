@@ -1,4 +1,4 @@
-import { randomId, roundMoney } from '../../utils/crypto.js';
+import { randomId, roundMoney, sha256Hex } from '../../utils/crypto.js';
 import { badRequest, notFound, unauthorized, forbidden, conflict } from '../../utils/errors.js';
 import { cleanString, validateNumber, validateEnum } from '../../utils/validator.js';
 import { sendJson } from '../../utils/http.js';
@@ -6,6 +6,32 @@ import { requireAuth } from '../../middleware/auth.js';
 import { notifyUser } from '../../services/notificationService.js';
 import { reverseOrderEarnings } from '../../services/earningsService.js';
 import { recordAudit } from '../../services/auditService.js';
+import { postBalancedJournal } from '../../services/ledgerService.js';
+
+async function postOrderPaymentJournal(db, order, payment, receivableAccount = '1010') {
+  if (!order || Number(payment.amount) <= 0) return;
+  const total = roundMoney(Number(payment.amount));
+  const tax = roundMoney(Math.max(0, Number(order.tax_amount || 0)));
+  const comm = roundMoney(Math.max(0, Number(order.commission_amount || 0)));
+  const deliv = roundMoney(Math.max(0, Number(order.delivery_fee || 0)));
+  const restPayable = roundMoney(Math.max(0, total - tax - comm - deliv));
+  const entries = [
+    { accountCode: receivableAccount, debit: total, credit: 0, counterpartyType: 'payment', counterpartyId: payment.id },
+  ];
+  if (restPayable > 0) entries.push({ accountCode: '2010', debit: 0, credit: restPayable, counterpartyType: 'restaurant', counterpartyId: order.restaurant_id });
+  if (tax > 0) entries.push({ accountCode: '2030', debit: 0, credit: tax });
+  if (comm > 0) entries.push({ accountCode: '4010', debit: 0, credit: comm });
+  if (deliv > 0) entries.push({ accountCode: '4020', debit: 0, credit: deliv });
+  if (entries.length < 2) return;
+  await postBalancedJournal(db, {
+    sourceModule: 'payments',
+    sourceReferenceId: payment.id,
+    journalType: 'order_payment_captured',
+    description: `Payment captured for order ${order.order_number}`,
+    currency: payment.currency || 'INR',
+    entries,
+  });
+}
 
 export function registerPaymentRoutes(router) {
   // GET /api/payments/order/:orderId
@@ -63,6 +89,13 @@ export function registerPaymentRoutes(router) {
           [providerPaymentId, now, now, payment.id]
         );
         await db.run("UPDATE orders SET payment_status = 'paid', updated_at = ? WHERE id = ?", [now, payment.order_id]);
+        await db.run(
+          `INSERT INTO payment_attempts (id, payment_id, order_id, attempt_number, provider, method, provider_order_id, provider_payment_id, amount, currency, status, completed_at)
+           VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'succeeded', ?)`,
+          [randomId(), payment.id, payment.order_id, payment.provider, payment.method, providerOrderId, providerPaymentId, payment.amount, payment.currency, now]
+        );
+        const ord = await db.get('SELECT * FROM orders WHERE id = ?', [payment.order_id]);
+        await postOrderPaymentJournal(db, ord, payment, '1010');
         await recordAudit(db, { req, user }, {
           action: 'payment.verified_server_side',
           targetType: 'payment',
@@ -123,6 +156,12 @@ export function registerPaymentRoutes(router) {
         "UPDATE orders SET payment_method = ?, payment_status = 'pending', updated_at = ? WHERE id = ?",
         [method, now, order.id]
       );
+      const attemptCount = (await db.get('SELECT COUNT(*) AS cnt FROM payment_attempts WHERE order_id = ?', [order.id])).cnt;
+      await db.run(
+        `INSERT INTO payment_attempts (id, payment_id, order_id, attempt_number, provider, method, provider_order_id, amount, currency, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [randomId(), paymentId, order.id, Number(attemptCount) + 1, intent.provider, method, intent.providerOrderId, order.total_amount, order.currency, intent.status === 'pending' ? 'pending' : 'initiated']
+      );
     });
 
     sendJson(res, 201, {
@@ -162,9 +201,19 @@ export function registerPaymentRoutes(router) {
   // POST /api/payments/webhook — server-to-server signed webhook with raw-body HMAC verification
   router.post('/api/payments/webhook', async (ctx) => {
     const { rawBody, body, req, db, providers, res } = ctx;
-    const sig = req.headers['x-payment-signature'] || req.headers['x-razorpay-signature'] || req.headers['stripe-signature'] || '';
+    // BUG-005 (Option A): Only accept signatures from implemented providers (sandbox_hmac / Razorpay).
+    const sig = req.headers['x-payment-signature'] || req.headers['x-razorpay-signature'] || '';
+
+    const payloadHash = sha256Hex(rawBody || Buffer.from(''));
+    const rawEventId = String(req.headers['x-razorpay-event-id'] || body.eventId || body.id || `${payloadHash.slice(0, 24)}`);
 
     if (!providers.payment.verifyWebhookSignature(rawBody, sig)) {
+      await db.run(
+        `INSERT INTO payment_webhook_events (id, provider, provider_event_id, event_type, signature_valid, processing_status, payload_sha256, failure_reason)
+         VALUES (?, ?, ?, ?, 0, 'failed', ?, 'INVALID_WEBHOOK_SIGNATURE')
+         ON CONFLICT (provider, provider_event_id) DO NOTHING`,
+        [randomId(), providers.payment.name || 'unknown', `bad_${rawEventId}`, String(body.event || body.type || 'unknown').slice(0, 80), payloadHash]
+      );
       throw unauthorized('Invalid payment webhook signature', 'INVALID_WEBHOOK_SIGNATURE');
     }
 
@@ -193,8 +242,12 @@ export function registerPaymentRoutes(router) {
     const isFailureEvent = eventType === 'payment.failed';
     const isRefundEvent = eventType === 'refund.processed';
 
-    // Idempotent duplicate webhook guard
-    if (payment.provider_payment_id === providerPaymentId && payment.status === 'succeeded' && isSuccessEvent) {
+    // Idempotent duplicate webhook guard (status check + immutable payment_webhook_events log)
+    const dupEvent = await db.get(
+      'SELECT id FROM payment_webhook_events WHERE provider = ? AND provider_event_id = ? AND processing_status = ?',
+      [payment.provider, rawEventId, 'processed']
+    );
+    if (dupEvent || (payment.provider_payment_id === providerPaymentId && payment.status === 'succeeded' && isSuccessEvent)) {
       sendJson(res, 200, { received: true, deduplicated: true });
       return;
     }
@@ -202,6 +255,12 @@ export function registerPaymentRoutes(router) {
     const now = new Date().toISOString();
     if (isSuccessEvent) {
       if (reportedAmount !== null && Math.abs(reportedAmount - Number(payment.amount)) > 0.01) {
+        await db.run(
+          `INSERT INTO payment_webhook_events (id, provider, provider_event_id, event_type, signature_valid, processing_status, payload_sha256, failure_reason, order_id, payment_id, processed_at)
+           VALUES (?, ?, ?, ?, 1, 'failed', ?, 'AMOUNT_MISMATCH', ?, ?, ?)
+           ON CONFLICT (provider, provider_event_id) DO NOTHING`,
+          [randomId(), payment.provider, rawEventId, eventType, payloadHash, payment.order_id, payment.id, now]
+        );
         throw badRequest('Webhook payment amount does not match order amount', 'AMOUNT_MISMATCH');
       }
 
@@ -217,6 +276,14 @@ export function registerPaymentRoutes(router) {
           "UPDATE orders SET payment_status = 'paid', updated_at = ? WHERE id = ?",
           [now, payment.order_id]
         );
+        await db.run(
+          `INSERT INTO payment_webhook_events (id, provider, provider_event_id, event_type, signature_valid, processing_status, payload_sha256, order_id, payment_id, processed_at)
+           VALUES (?, ?, ?, ?, 1, 'processed', ?, ?, ?, ?)
+           ON CONFLICT (provider, provider_event_id) DO UPDATE SET processing_status = 'processed', processed_at = excluded.processed_at`,
+          [randomId(), payment.provider, rawEventId, eventType, payloadHash, payment.order_id, payment.id, now]
+        );
+        const ord = await db.get('SELECT * FROM orders WHERE id = ?', [payment.order_id]);
+        await postOrderPaymentJournal(db, ord, payment, '1010');
         await recordAudit(db, { req, user: { id: null, role: 'payment_webhook' } }, {
           action: 'payment.webhook_succeeded',
           targetType: 'payment',
@@ -319,6 +386,19 @@ export async function processOrderRefund(db, providers, ctx, { orderId, amount =
       [randomId(), orderId, order.status, isFull ? 'refunded' : order.status, ctx.user?.id || null, ctx.user?.role || 'admin', `Refund ${refundAmount}: ${reason}`]
     );
     if (isFull) await reverseOrderEarnings(db, orderId);
+    if (refundAmount > 0 && providerResult.status === 'processed') {
+      await postBalancedJournal(db, {
+        sourceModule: 'refunds',
+        sourceReferenceId: refundId,
+        journalType: 'order_refund_processed',
+        description: `Refund for order ${order.order_number}: ${reason}`,
+        currency: order.currency || 'INR',
+        entries: [
+          { accountCode: '5020', debit: refundAmount, credit: 0 },
+          { accountCode: '1010', debit: 0, credit: refundAmount, counterpartyType: 'payment', counterpartyId: payment.id },
+        ],
+      });
+    }
 
     await recordAudit(db, ctx, {
       action: 'payment.refund_initiated',

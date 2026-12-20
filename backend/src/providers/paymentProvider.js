@@ -176,28 +176,51 @@ export function createPaymentProvider(config) {
       if (provider === 'sandbox_hmac') {
         return { status: 'processed', providerRefundId: `sbox_ref_${randomId()}`, note: reason };
       }
-      if (provider === 'razorpay' && this.isOnlineConfigured() && payment.provider_payment_id) {
-        const res = await fetch(
-          `https://api.razorpay.com/v1/payments/${encodeURIComponent(payment.provider_payment_id)}/refund`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: razorpayAuthHeader(),
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              amount: Math.round(Number(amount) * 100),
-              notes: { reason },
-            }),
-          }
-        );
-        const data = await res.json();
-        if (res.ok && data?.id) {
-          return {
-            status: data.status === 'processed' ? 'processed' : 'pending',
-            providerRefundId: data.id,
-          };
+      if (provider === 'razorpay') {
+        if (!this.isOnlineConfigured() || !payment.provider_payment_id) {
+          throw serviceUnavailable(
+            'Razorpay refund cannot be processed because gateway credentials or payment reference are missing.',
+            'RAZORPAY_REFUND_FAILED'
+          );
         }
+        let res;
+        let data = null;
+        try {
+          res = await fetch(
+            `https://api.razorpay.com/v1/payments/${encodeURIComponent(payment.provider_payment_id)}/refund`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: razorpayAuthHeader(),
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                amount: Math.round(Number(amount) * 100),
+                notes: { reason },
+              }),
+              signal: AbortSignal.timeout(10_000),
+            }
+          );
+          data = await res.json().catch(() => null);
+        } catch (err) {
+          throw serviceUnavailable(
+            err?.name === 'TimeoutError'
+              ? 'Razorpay refund request timed out'
+              : 'Unable to reach Razorpay refund API',
+            'RAZORPAY_REFUND_FAILED'
+          );
+        }
+        if (!res.ok || !data?.id) {
+          throw serviceUnavailable(
+            data?.error?.description || 'Razorpay refund request failed',
+            'RAZORPAY_REFUND_FAILED',
+            { statusCode: res.status }
+          );
+        }
+        return {
+          status: data.status === 'processed' ? 'processed' : 'pending',
+          providerRefundId: data.id,
+        };
       }
       if (!this.isOnlineConfigured()) {
         return { status: 'pending', providerRefundId: null };

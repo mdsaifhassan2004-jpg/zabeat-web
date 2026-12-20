@@ -466,4 +466,55 @@ class ZabeatApi {
       if (orderId != null && orderId.isNotEmpty) 'orderId': orderId,
     });
   }
+
+  Future<List<Map<String, dynamic>>> getServiceAreas({String? state, String? city}) async {
+    final Map<String, String> qp = <String, String>{};
+    if (state != null && state.isNotEmpty) qp['state'] = state;
+    if (city != null && city.isNotEmpty) qp['city'] = city;
+    final String query = qp.isEmpty ? '' : '?${Uri(queryParameters: qp).query}';
+    final Map<String, dynamic> res = await client.request('GET', '/api/service-areas$query');
+    return (res['serviceAreas'] as List<dynamic>? ?? const <dynamic>[])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> getFavorites() {
+    return client.request('GET', '/api/favorites');
+  }
+
+  Future<void> addFavorite({required String targetType, required String targetId}) async {
+    await client.request('POST', '/api/favorites', body: <String, dynamic>{
+      'targetType': targetType,
+      'targetId': targetId,
+    });
+  }
+
+  Future<void> removeFavorite({required String targetType, required String targetId}) async {
+    await client.request('DELETE', '/api/favorites/$targetType/$targetId');
+  }
+
+  Future<List<Map<String, dynamic>>> getConsents() async {
+    final Map<String, dynamic> res = await client.request('GET', '/api/me/consents');
+    return (res['consents'] as List<dynamic>? ?? const <dynamic>[])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<void> recordConsent({required String consentType, required bool granted, String policyVersion = '1.0'}) async {
+    await client.request('POST', '/api/me/consents', body: <String, dynamic>{
+      'consentType': consentType,
+      'granted': granted,
+      'policyVersion': policyVersion,
+    });
+  }
+
+  Future<Map<String, dynamic>> exportMyData() {
+    return client.request('GET', '/api/me/export');
+  }
+
+  Future<Map<String, dynamic>> requestAccountDeletion({String reason = ''}) {
+    return client.request('POST', '/api/me/delete-request', body: <String, dynamic>{
+      if (reason.isNotEmpty) 'reason': reason,
+    });
+  }
 }

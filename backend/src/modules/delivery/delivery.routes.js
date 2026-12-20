@@ -225,7 +225,7 @@ export function registerDeliveryRoutes(router) {
       throw forbidden('Not assigned to this order');
     }
     if (!['assigned_to_delivery_partner', 'picked_up', 'out_for_delivery'].includes(order.status)) {
-      throw conflict(`Location updates are only permitted during an active delivery (current: ${order.status})`);
+      throw conflict(`Pickup confirmation is only permitted during an active delivery (current: ${order.status})`);
     }
     const updated = await transitionOrderStatus(db, config, providers, ctx, {
       orderId: order.id,
@@ -290,7 +290,7 @@ export function registerDeliveryRoutes(router) {
       throw forbidden('Not assigned to this order');
     }
     if (!['assigned_to_delivery_partner', 'picked_up', 'out_for_delivery'].includes(order.status)) {
-      throw conflict(`Location updates are only permitted during an active delivery (current: ${order.status})`);
+      throw conflict(`Delivery completion is only permitted during an active delivery (current: ${order.status})`);
     }
     if (!['picked_up', 'out_for_delivery'].includes(order.status)) {
       throw conflict(`Order must be picked_up or out_for_delivery before completion (current: ${order.status})`);

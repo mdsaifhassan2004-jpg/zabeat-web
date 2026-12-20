@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -771,5 +771,54 @@ void main() {
     expect(find.text('Payment Successful'), findsOneWidget);
     expect(find.text('pay_rp_123'), findsOneWidget);
     expect(find.text('Track Your Order'), findsOneWidget);
+  });
+
+  test('BUG-004: ApiClient shares a single refresh call across concurrent 401 responses', () async {
+    int refreshCalls = 0;
+    int expiredCalls = 0;
+    final MockClient mockHttp = MockClient((http.Request req) async {
+      if (req.url.path == '/api/auth/refresh') {
+        refreshCalls++;
+        final Map<String, dynamic> body = jsonDecode(req.body) as Map<String, dynamic>;
+        // Simulate server rotation: only the original refresh token succeeds
+        if (body['refreshToken'] != 'rt_old') {
+          return http.Response(jsonEncode(<String, dynamic>{'error': <String, dynamic>{'code': 'REFRESH_INVALID', 'message': 'Rotated'}}), 401);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        return http.Response(
+          jsonEncode(<String, dynamic>{
+            'tokens': <String, dynamic>{'accessToken': 'at_new', 'refreshToken': 'rt_new'},
+          }),
+          200,
+        );
+      }
+      final String? auth = req.headers['Authorization'];
+      if (auth == 'Bearer at_new') {
+        return http.Response(jsonEncode(<String, dynamic>{'ok': true, 'path': req.url.path}), 200);
+      }
+      return http.Response(
+        jsonEncode(<String, dynamic>{'error': <String, dynamic>{'code': 'TOKEN_INVALID', 'message': 'Expired'}}),
+        401,
+      );
+    });
+
+    final ApiClient client = ApiClient(
+      httpClient: mockHttp,
+      tokenStorage: TokenStorage(memoryOnly: true),
+      onAuthExpired: () => expiredCalls++,
+    );
+    client.setTokens(const AuthTokens(accessToken: 'at_old', refreshToken: 'rt_old'));
+
+    final List<Map<String, dynamic>> results = await Future.wait<Map<String, dynamic>>(<Future<Map<String, dynamic>>>[
+      client.request('GET', '/api/orders'),
+      client.request('GET', '/api/addresses'),
+    ]);
+
+    expect(refreshCalls, 1);
+    expect(expiredCalls, 0);
+    expect(results[0]['ok'], true);
+    expect(results[1]['ok'], true);
+    expect(client.tokens?.accessToken, 'at_new');
+    expect(client.tokens?.refreshToken, 'rt_new');
   });
 }

@@ -32,6 +32,7 @@ class ApiClient {
   final TokenStorage _storage;
   void Function()? onAuthExpired;
   AuthTokens? _tokens;
+  Future<bool>? _refreshInFlight;
 
   AuthTokens? get tokens => _tokens;
 
@@ -104,12 +105,35 @@ class ApiClient {
     }
   }
 
-  Future<bool> _tryRefresh() async {
+  Future<bool> _tryRefresh() {
+    // BUG-004: Single-flight guard so concurrent 401 responses share one refresh call
+    // instead of racing and revoking the freshly rotated refresh token.
+    final Future<bool>? inFlight = _refreshInFlight;
+    if (inFlight != null) return inFlight;
+
+    final String refreshToken = _tokens?.refreshToken ?? '';
+    if (refreshToken.isEmpty) {
+      setTokens(null);
+      onAuthExpired?.call();
+      return Future<bool>.value(false);
+    }
+
+    final Future<bool> future = _performRefresh(refreshToken);
+    _refreshInFlight = future;
+    future.whenComplete(() {
+      if (identical(_refreshInFlight, future)) {
+        _refreshInFlight = null;
+      }
+    });
+    return future;
+  }
+
+  Future<bool> _performRefresh(String refreshToken) async {
     try {
       final Map<String, dynamic> res = await request(
         'POST',
         '/api/auth/refresh',
-        body: <String, dynamic>{'refreshToken': _tokens!.refreshToken},
+        body: <String, dynamic>{'refreshToken': refreshToken},
         retryOn401: false,
       );
       setTokens(AuthTokens.fromJson(res['tokens'] as Map<String, dynamic>));

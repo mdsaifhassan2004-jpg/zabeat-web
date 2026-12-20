@@ -43,6 +43,16 @@ function toBool(val, fallback) {
   return ['1', 'true', 'yes', 'on'].includes(String(val).toLowerCase());
 }
 
+function parseTrustProxyHops(val) {
+  if (val === undefined || val === null || val === '') return 0;
+  const normalized = String(val).trim().toLowerCase();
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return 0;
+  if (['true', 'yes', 'on'].includes(normalized)) return 1;
+  const n = Number.parseInt(normalized, 10);
+  if (Number.isFinite(n) && n > 0) return Math.min(10, n);
+  return 0;
+}
+
 export function loadConfig(overrides = {}) {
   const env = { ...process.env, ...overrides };
   const nodeEnv = env.NODE_ENV || 'development';
@@ -93,6 +103,7 @@ export function loadConfig(overrides = {}) {
     port: toInt(env.PORT, 4000),
     appName: env.APP_NAME || 'Zabeat',
     serveAdminPanel: toBool(env.SERVE_ADMIN_PANEL, true),
+    trustProxyHops: parseTrustProxyHops(env.TRUST_PROXY),
     corsOrigins,
     jwtSecret,
     jwtIssuer: env.JWT_ISSUER || 'zabeat-api',
@@ -103,10 +114,14 @@ export function loadConfig(overrides = {}) {
     rateLimitGlobalPerMin: toInt(env.RATE_LIMIT_GLOBAL_PER_MIN, 180),
     rateLimitAuthPerMin: toInt(env.RATE_LIMIT_AUTH_PER_MIN, 20),
     rateLimitOtpPer10Min: toInt(env.RATE_LIMIT_OTP_PER_10MIN, 5),
+    loginLockoutMaxAttempts: toInt(env.LOGIN_LOCKOUT_MAX_ATTEMPTS, 5),
+    loginLockoutMinutes: toInt(env.LOGIN_LOCKOUT_MINUTES, 15),
     dbClient: (env.DB_CLIENT || 'sqlite').toLowerCase(),
     sqlitePath,
     databaseUrl: env.DATABASE_URL || '',
     dbSsl: env.DB_SSL === undefined || env.DB_SSL === '' ? null : toBool(env.DB_SSL, true),
+    dbSslCa: env.DB_SSL_CA || '',
+    dbSslStrict: env.DB_SSL_STRICT === undefined || env.DB_SSL_STRICT === '' ? null : toBool(env.DB_SSL_STRICT, true),
     dbPoolMax: toInt(env.DB_POOL_MAX, 10),
     storageProvider: (env.STORAGE_PROVIDER || 'local').toLowerCase(),
     uploadDir,
@@ -131,8 +146,21 @@ export function loadConfig(overrides = {}) {
       provider: (env.SMS_PROVIDER || 'unconfigured').toLowerCase(),
       apiKey: env.SMS_API_KEY || '',
       senderId: env.SMS_SENDER_ID || 'ZABEAT',
+      twilioAccountSid: env.TWILIO_ACCOUNT_SID || '',
+      twilioAuthToken: env.TWILIO_AUTH_TOKEN || '',
+      twilioFromNumber: env.TWILIO_FROM_NUMBER || '',
       otpTtlSeconds: toInt(env.OTP_TTL_SECONDS, 300),
       otpMaxAttempts: toInt(env.OTP_MAX_ATTEMPTS, 5),
+    },
+    email: {
+      provider: (env.EMAIL_PROVIDER || 'unconfigured').toLowerCase(),
+      from: env.EMAIL_FROM || '',
+      resendApiKey: env.RESEND_API_KEY || '',
+      brevoApiKey: env.BREVO_API_KEY || '',
+      smtpHost: env.SMTP_HOST || '',
+      smtpPort: toInt(env.SMTP_PORT, 465),
+      smtpUser: env.SMTP_USER || '',
+      smtpPass: env.SMTP_PASS || '',
     },
     push: {
       provider: (env.PUSH_PROVIDER || 'unconfigured').toLowerCase(),

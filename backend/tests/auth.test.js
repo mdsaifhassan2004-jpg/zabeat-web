@@ -112,3 +112,51 @@ test('auth: registration, phone/email login, refresh rotation, logout & password
     await h.close();
   }
 });
+
+test('BUG-002: PATCH /api/auth/me clears email/phone verification flags only when changed', async () => {
+  const h = await createTestHarness();
+  try {
+    const cust = await h.registerAndToken({
+      fullName: 'Verified User',
+      email: 'verified@example.com',
+      phone: '+919876543211',
+      password: 'Password123',
+      role: 'customer',
+    });
+    const now = new Date().toISOString();
+    await h.app.db.run(
+      'UPDATE users SET email_verified_at = ?, phone_verified_at = ? WHERE id = ?',
+      [now, now, cust.user.id]
+    );
+
+    // Submitting unchanged email/phone keeps both verified flags intact
+    const sameRes = await h.req('PATCH', '/api/auth/me', {
+      token: cust.token,
+      body: { fullName: 'Verified User 2', email: 'VERIFIED@example.com', phone: '+91 98765-43211' },
+    });
+    assert.equal(sameRes.status, 200);
+    assert.equal(sameRes.data.user.emailVerified, true);
+    assert.equal(sameRes.data.user.phoneVerified, true);
+
+    // Changing email clears ONLY emailVerified
+    const changeEmail = await h.req('PATCH', '/api/auth/me', {
+      token: cust.token,
+      body: { email: 'newemail@example.com' },
+    });
+    assert.equal(changeEmail.status, 200);
+    assert.equal(changeEmail.data.user.email, 'newemail@example.com');
+    assert.equal(changeEmail.data.user.emailVerified, false);
+    assert.equal(changeEmail.data.user.phoneVerified, true);
+
+    // Changing phone clears phoneVerified
+    const changePhone = await h.req('PATCH', '/api/auth/me', {
+      token: cust.token,
+      body: { phone: '+919876543299' },
+    });
+    assert.equal(changePhone.status, 200);
+    assert.equal(changePhone.data.user.phone, '+919876543299');
+    assert.equal(changePhone.data.user.phoneVerified, false);
+  } finally {
+    await h.close();
+  }
+});

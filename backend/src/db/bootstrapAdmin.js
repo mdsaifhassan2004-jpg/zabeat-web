@@ -9,7 +9,7 @@ import { validateEmail, validatePassword, validatePhone, cleanString } from '../
 
 const __filename = fileURLToPath(import.meta.url);
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+async function main() {
   const email = validateEmail(process.env.ADMIN_EMAIL, { required: true });
   const phone = process.env.ADMIN_PHONE ? validatePhone(process.env.ADMIN_PHONE) : null;
   const password = validatePassword(process.env.ADMIN_PASSWORD, 'ADMIN_PASSWORD');
@@ -45,4 +45,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   } finally {
     await db.close();
   }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  await main();
 }

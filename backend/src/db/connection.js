@@ -74,18 +74,23 @@ export function toPostgresSql(sql) {
 }
 
 function shouldUseSsl(config) {
-  if (config.dbSsl === true) return { rejectUnauthorized: false };
   if (config.dbSsl === false) return false;
   const url = String(config.databaseUrl || '').toLowerCase();
-  if (
+  const wantsSsl =
+    config.dbSsl === true ||
     url.includes('supabase.co') ||
     url.includes('supabase.com') ||
     url.includes('sslmode=require') ||
-    url.includes('sslmode=verify-full')
-  ) {
-    return { rejectUnauthorized: false };
+    url.includes('sslmode=verify-full');
+  if (!wantsSsl) return false;
+
+  // SEC-005: Support pinned CA certificate & strict TLS verification in production.
+  if (config.dbSslCa) {
+    const caValue = fs.existsSync(config.dbSslCa) ? fs.readFileSync(config.dbSslCa, 'utf8') : config.dbSslCa;
+    return { rejectUnauthorized: true, ca: caValue };
   }
-  return false;
+  const rejectUnauthorized = config.dbSslStrict !== null ? Boolean(config.dbSslStrict) : false;
+  return { rejectUnauthorized };
 }
 
 async function openPostgresDatabase(config) {
@@ -109,6 +114,8 @@ async function openPostgresDatabase(config) {
     max: config.dbPoolMax || 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
+    statement_timeout: 15_000,
+    query_timeout: 15_000,
   });
 
   pool.on('connect', (client) => {

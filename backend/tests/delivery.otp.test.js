@@ -112,6 +112,20 @@ test('delivery: onboarding, approval, assignment, GPS ping, OTP-verified deliver
     });
     assert.equal(postDeliveryGps.status, 409);
 
+    // BUG-008: Pickup and completion return accurate error messages (not "Location updates")
+    const postDeliveryPickup = await h.req('POST', `/api/delivery/orders/${orderId}/pickup`, {
+      token: rider.token,
+    });
+    assert.equal(postDeliveryPickup.status, 409);
+    assert.match(postDeliveryPickup.data.error.message, /^Pickup confirmation is only permitted during an active delivery/);
+
+    const postDeliveryComplete = await h.req('POST', `/api/delivery/orders/${orderId}/complete`, {
+      token: rider.token,
+      body: { deliveryOtp: '123456' },
+    });
+    assert.equal(postDeliveryComplete.status, 409);
+    assert.match(postDeliveryComplete.data.error.message, /^Delivery completion is only permitted during an active delivery/);
+
     // Customer leaves review
     const review = await h.req('POST', `/api/orders/${orderId}/review`, {
       token: customer.token,

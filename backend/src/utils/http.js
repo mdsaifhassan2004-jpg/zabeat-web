@@ -1,3 +1,4 @@
+import net from 'node:net';
 import { badRequest } from './errors.js';
 
 export async function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
@@ -76,10 +77,21 @@ export function parseQuery(searchParams) {
   return out;
 }
 
-export function getClientIp(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
+export function getClientIp(req, trustProxyHops = 0) {
+  const remote = req.socket?.remoteAddress || 'unknown';
+  const hops = Number.isInteger(trustProxyHops) ? trustProxyHops : (trustProxyHops ? 1 : 0);
+  if (hops <= 0) {
+    return remote;
   }
-  return req.socket?.remoteAddress || 'unknown';
+  const xff = req.headers?.['x-forwarded-for'];
+  if (typeof xff !== 'string' || !xff.trim()) {
+    return remote;
+  }
+  // Take the IP appended by the outermost trusted proxy hop from the right,
+  // ignoring any client-spoofed leftmost entries.
+  const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) return remote;
+  const idx = Math.max(0, parts.length - hops);
+  const candidate = parts[idx];
+  return net.isIP(candidate) ? candidate : remote;
 }
