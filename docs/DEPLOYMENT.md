@@ -28,9 +28,10 @@
 ## 4. Admin / Partner Web Console
 - Served out-of-the-box by the backend when `SERVE_ADMIN_PANEL=true`, or deploy `admin-panel/` statically to Nginx/CDN proxying `/api/*` to the backend.
 
-## 5. Android App Build
+## 5. Customer React Web App (`web-storefront/`)
 ```bash
-cd customer_app
-flutter build appbundle --release --dart-define=API_BASE_URL=https://api.yourdomain.com
+cd web-storefront
+npm ci
+npm run build
 ```
-Configure Android release signing (`key.properties`) outside version control before uploading to Google Play.
+Serve `web-storefront/dist/` via the backend at `/order` (automatic when built) or behind your HTTPS reverse proxy so PWA `manifest.json` and `sw.js` work on mobile browsers. Before enabling live Razorpay Web Checkout JS, authorize the narrow Razorpay CSP directive in `backend/src/middleware/securityHeaders.js`.

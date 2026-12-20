@@ -12,10 +12,10 @@ Share any of the following whenever you are ready to wire live third-party servi
 4. **SMS / OTP Provider**
    - Choice of provider (MSG91, Twilio, 2Factor, etc.), API key, sender ID, approved DLT templates (if India).
 5. **Push Notifications (Firebase)**
-   - `FCM_PROJECT_ID`, `FCM_CLIENT_EMAIL`, `FCM_PRIVATE_KEY` (and `google-services.json` / `GoogleService-Info.plist` for Flutter).
+   - `FCM_PROJECT_ID`, `FCM_CLIENT_EMAIL`, `FCM_PRIVATE_KEY` (optional, for Web Push / future mobile push).
 6. **Maps & Geolocation**
    - Google Maps or Mapbox API key for live route rendering, geocoding, and traffic-aware ETAs.
 7. **Cloud File Storage**
    - S3 / Cloudflare R2 bucket name, region, endpoint, access key, secret key, and CDN base URL.
 8. **Domain & Deployment Target**
-   - Production API domain (e.g. `https://api.zabeat.com`), Admin Panel domain, and Android package ID (`com.zabeat.customer`).
+   - Production API domain (e.g. `https://api.zabeat.com`), Customer Web App (`/order`), and Admin Panel (`/`).

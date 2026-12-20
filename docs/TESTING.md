@@ -16,10 +16,10 @@ Test suites in `backend/tests/`:
 - `security.test.js`: Unauthorized access, privilege escalation, SQLi/XSS payload handling, invalid file magic-byte upload rejection, private document access control, path traversal rejection.
 - `admin.test.js`: Dashboard KPIs, customer activation/deactivation, commissions, CSV report export with formula sanitization, coupons, banners, broadcasts, audit logs.
 
-## Flutter Tests & Static Analysis
+## Customer React Web App Build Check
 
 ```bash
-cd customer_app
-flutter analyze
-flutter test
+cd web-storefront
+npm ci
+npm run build
 ```

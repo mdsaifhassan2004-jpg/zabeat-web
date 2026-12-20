@@ -7,6 +7,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BACKEND_ROOT = path.resolve(__dirname, '..', '..');
 
+export const dotenvKeys = new Set();
+
 function loadDotEnv(filePath) {
   if (!fs.existsSync(filePath)) return;
   const content = fs.readFileSync(filePath, 'utf8');
@@ -22,6 +24,7 @@ function loadDotEnv(filePath) {
     }
     if (process.env[key] === undefined) {
       process.env[key] = value;
+      dotenvKeys.add(key);
     }
   }
 }
@@ -107,8 +110,13 @@ export function loadConfig(overrides = {}) {
     corsOrigins,
     jwtSecret,
     jwtIssuer: env.JWT_ISSUER || 'zabeat-api',
-    accessTokenTtlSeconds: toInt(env.ACCESS_TOKEN_TTL_SECONDS, 900),
+    accessTokenTtlSeconds: toInt(env.ACCESS_TOKEN_TTL_SECONDS, 600),
     refreshTokenTtlDays: toInt(env.REFRESH_TOKEN_TTL_DAYS, 30),
+    refreshTokenTtlSeconds: env.REFRESH_TOKEN_TTL_SECONDS
+      ? toInt(env.REFRESH_TOKEN_TTL_SECONDS, 600)
+      : 600,
+    adminAccessTokenTtlSeconds: toInt(env.ADMIN_ACCESS_TOKEN_TTL_SECONDS, 86400),
+    adminRefreshTokenTtlSeconds: toInt(env.ADMIN_REFRESH_TOKEN_TTL_SECONDS, 86400),
     scryptCost: toInt(env.BCRYPT_OR_SCRYPT_COST, isProd ? 16384 : 16384),
     otpEncKey: Buffer.from(otpEncKey, 'base64').subarray(0, 32),
     rateLimitGlobalPerMin: toInt(env.RATE_LIMIT_GLOBAL_PER_MIN, 180),
@@ -150,6 +158,7 @@ export function loadConfig(overrides = {}) {
       twilioAuthToken: env.TWILIO_AUTH_TOKEN || '',
       twilioFromNumber: env.TWILIO_FROM_NUMBER || '',
       otpTtlSeconds: toInt(env.OTP_TTL_SECONDS, 300),
+      passwordResetOtpTtlSeconds: toInt(env.PASSWORD_RESET_OTP_TTL_SECONDS, 600),
       otpMaxAttempts: toInt(env.OTP_MAX_ATTEMPTS, 5),
     },
     email: {

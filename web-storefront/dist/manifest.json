@@ -1,0 +1,19 @@
+{
+  "name": "Zabeat — Halal Food Ordering",
+  "short_name": "Zabeat",
+  "description": "Verified Halal food ordering and delivery web application.",
+  "start_url": "/order",
+  "scope": "/order/",
+  "display": "standalone",
+  "background_color": "#0B0908",
+  "theme_color": "#FF6B00",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/order/assets/biryani.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any"
+    }
+  ]
+}

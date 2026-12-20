@@ -3,7 +3,7 @@
 ## High-Level Topology
 
 ```text
-Customer Flutter App (customer_app/)     Web Operations Console (admin-panel/)
+Customer React Web App (web-storefront/)  Web Operations Console (admin-panel/)
   • Auth & Profile                         • Super Admin / Admin Panel
   • Discovery & Halal Filters              • Restaurant Owner Console
   • Cart, Coupons & Checkout               • Delivery Partner Console

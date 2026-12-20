@@ -2,17 +2,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { loadConfig } from '../src/config/env.js';
+import { dotenvKeys, loadConfig } from '../src/config/env.js';
 import { createZabeatApp } from '../src/app.js';
 import { seedSystemData } from '../src/db/seedSystem.js';
 import { hashPassword, randomId } from '../src/utils/crypto.js';
 
 export async function createTestHarness(envOverrides = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zabeat-test-'));
-  const isPostgres = (envOverrides.DB_CLIENT || process.env.DB_CLIENT || 'sqlite').toLowerCase().startsWith('postgres');
+  // Never let backend/.env accidentally point automated tests at a live database or external provider.
+  const explicitDbClient = envOverrides.DB_CLIENT || (dotenvKeys.has('DB_CLIENT') ? undefined : process.env.DB_CLIENT);
+  const isPostgres = (explicitDbClient || 'sqlite').toLowerCase().startsWith('postgres');
   const config = loadConfig({
     NODE_ENV: 'test',
     DB_CLIENT: isPostgres ? 'postgres' : 'sqlite',
+    DATABASE_URL: isPostgres ? (envOverrides.DATABASE_URL ?? process.env.DATABASE_URL ?? '') : '',
+    SMS_PROVIDER: 'unconfigured',
+    EMAIL_PROVIDER: 'unconfigured',
     SQLITE_PATH: path.join(tmpDir, 'test.sqlite'),
     UPLOAD_DIR: path.join(tmpDir, 'uploads'),
     JWT_SECRET: crypto.randomBytes(32).toString('base64url'),

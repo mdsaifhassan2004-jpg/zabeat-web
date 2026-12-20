@@ -52,7 +52,7 @@ const STATIC_MIME = {
 };
 
 function tryServeAdminPanel(res, adminPanelDir, pathname) {
-  const safeBase = path.resolve(adminPanelDir);
+    const safeBase = path.resolve(adminPanelDir);
   if (!fs.existsSync(safeBase)) return false;
 
   const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
@@ -141,8 +141,15 @@ export async function createZabeatApp(config) {
       const rawPathname = parsedUrl.pathname;
 
       if (!rawPathname.startsWith('/api/')) {
-        if (config.serveAdminPanel && (req.method === 'GET' || req.method === 'HEAD')) {
-          if (tryServeAdminPanel(res, config.adminPanelDir, rawPathname)) return;
+        if (req.method === 'GET' || req.method === 'HEAD') {
+          if (rawPathname === '/order' || rawPathname.startsWith('/order/')) {
+            const webRoot = path.resolve(config.backendRoot, '..', 'web-storefront');
+            const distDir = path.join(webRoot, 'dist');
+            const storefrontDir = fs.existsSync(distDir) ? distDir : webRoot;
+            const subPath = rawPathname === '/order' ? '/' : rawPathname.slice('/order'.length);
+            if (tryServeAdminPanel(res, storefrontDir, subPath)) return;
+          }
+          if (config.serveAdminPanel && tryServeAdminPanel(res, config.adminPanelDir, rawPathname)) return;
         }
         throw notFound('Endpoint not found');
       }

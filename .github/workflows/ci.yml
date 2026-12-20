@@ -91,21 +91,26 @@ jobs:
       - name: Run backend tests sequentially against PostgreSQL 16
         run: node --test --test-concurrency=1 tests/*.test.js
 
-  flutter-customer-app:
-    name: Flutter Analyze & Tests
+  web-storefront:
+    name: Customer React Web App Build
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: customer_app
+        working-directory: web-storefront
     steps:
       - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/setup-node@v4
         with:
-          channel: stable
-          cache: true
-      - name: Get Flutter packages
-        run: flutter pub get
-      - name: Analyze Dart code (fail on errors/warnings, allow SDK deprecation infos)
-        run: flutter analyze --no-fatal-infos
-      - name: Run Flutter unit & widget tests
-        run: flutter test
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web-storefront/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Build production React bundle
+        run: npm run build
+      - name: Verify required PWA and build outputs exist
+        run: |
+          test -f dist/index.html
+          test -f dist/manifest.json
+          test -f dist/sw.js
+          test -f dist/assets/icon.svg

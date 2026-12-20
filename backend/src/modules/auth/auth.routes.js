@@ -28,15 +28,25 @@ const SELF_REGISTER_ROLES = {
   delivery_partner: 'role_delivery_partner',
 };
 
-async function issueTokenPair(db, config, user, req) {
+async function issueTokenPair(db, config, user, req, fixedExpiresAtIso = null) {
+  const nowMs = Date.now();
+  const isAdmin = user.role === 'admin' || user.role === 'super_admin';
+  const maxAccessTtl = isAdmin ? config.adminAccessTokenTtlSeconds : config.accessTokenTtlSeconds;
+  const maxRefreshTtl = isAdmin ? config.adminRefreshTokenTtlSeconds : config.refreshTokenTtlSeconds;
+  const hardExpiryMs = fixedExpiresAtIso
+    ? new Date(fixedExpiresAtIso).getTime()
+    : nowMs + maxRefreshTtl * 1000;
+  const remainingSec = Math.max(1, Math.floor((hardExpiryMs - nowMs) / 1000));
+  const accessTtl = Math.min(maxAccessTtl, remainingSec);
+  const expiresAt = new Date(hardExpiryMs).toISOString();
+
   const accessToken = signJwt(
     { sub: user.id, role: user.role, typ: 'access' },
     config.jwtSecret,
-    { issuer: config.jwtIssuer, expiresInSeconds: config.accessTokenTtlSeconds }
+    { issuer: config.jwtIssuer, expiresInSeconds: accessTtl }
   );
   const rawRefresh = randomToken(48);
   const refreshHash = sha256Hex(rawRefresh);
-  const expiresAt = new Date(Date.now() + config.refreshTokenTtlDays * 86_400_000).toISOString();
 
   await db.run(
     `INSERT INTO refresh_tokens (id, user_id, token_hash, user_agent, ip_address, expires_at)
@@ -48,7 +58,8 @@ async function issueTokenPair(db, config, user, req) {
     accessToken,
     refreshToken: rawRefresh,
     tokenType: 'Bearer',
-    expiresIn: config.accessTokenTtlSeconds,
+    expiresIn: accessTtl,
+    sessionExpiresAt: expiresAt,
   };
 }
 
@@ -221,11 +232,15 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
       ? await db.get('SELECT id FROM users WHERE email = ?', [destination])
       : await db.get('SELECT id FROM users WHERE phone = ?', [destination]);
 
+    const otpTtl = purpose === 'password_reset'
+      ? config.sms.passwordResetOtpTtlSeconds
+      : config.sms.otpTtlSeconds;
+
     // Never reveal whether account exists for password_reset/login.
     if (user || purpose === 'phone_verify' || purpose === 'email_verify') {
       const code = generateNumericOtp(6);
       const codeHash = sha256Hex(`${destination}:${purpose}:${code}:${config.jwtSecret}`);
-      const expiresAt = new Date(Date.now() + config.sms.otpTtlSeconds * 1000).toISOString();
+      const expiresAt = new Date(Date.now() + otpTtl * 1000).toISOString();
 
       await db.run(
         `INSERT INTO otp_codes (id, user_id, destination, purpose, code_hash, max_attempts, expires_at)
@@ -242,7 +257,7 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
 
     sendJson(res, 200, {
       message: 'If the destination is eligible, a verification code has been dispatched.',
-      expiresInSeconds: config.sms.otpTtlSeconds,
+      expiresInSeconds: otpTtl,
       smsProviderConfigured: providers.sms.isConfigured ? providers.sms.isConfigured() : config.sms.provider !== 'unconfigured',
       emailProviderConfigured: providers.email?.isConfigured ? providers.email.isConfigured() : false,
     });
@@ -302,20 +317,26 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
       ? await db.get('SELECT id FROM users WHERE email = ?', [destination])
       : await db.get('SELECT id FROM users WHERE phone = ?', [destination]);
 
+    const resetTtlSeconds = config.sms.passwordResetOtpTtlSeconds;
     if (user) {
       const code = generateNumericOtp(6);
       const codeHash = sha256Hex(`${destination}:password_reset:${code}:${config.jwtSecret}`);
-      const expiresAt = new Date(Date.now() + config.sms.otpTtlSeconds * 1000).toISOString();
+      const expiresAt = new Date(Date.now() + resetTtlSeconds * 1000).toISOString();
       await db.run(
         `INSERT INTO otp_codes (id, user_id, destination, purpose, code_hash, max_attempts, expires_at)
          VALUES (?, ?, ?, 'password_reset', ?, ?, ?)`,
         [randomId(), user.id, destination, codeHash, config.sms.otpMaxAttempts, expiresAt]
       );
-      await providers.sms.sendOtp({ destination, code, purpose: 'password_reset' });
+      if (destination.includes('@') && providers.email) {
+        await providers.email.sendOtp({ destination, code, purpose: 'password_reset' });
+      } else {
+        await providers.sms.sendOtp({ destination, code, purpose: 'password_reset' });
+      }
     }
 
     sendJson(res, 200, {
       message: 'If an account matches that contact, a password reset code has been sent.',
+      expiresInSeconds: resetTtlSeconds,
     });
   });
 
@@ -436,9 +457,9 @@ export function registerAuthRoutes(router, { authLimiter, otpLimiter }) {
     const user = await serializeUser(db, tokenRow.user_id);
     if (!user || !user.isActive) throw unauthorized('Account inactive');
 
-    // Rotate refresh token.
+    // Rotate refresh token without extending past the original 10-minute session cap.
     await db.run('UPDATE refresh_tokens SET revoked_at = ? WHERE id = ?', [new Date().toISOString(), tokenRow.id]);
-    const tokens = await issueTokenPair(db, config, user, req);
+    const tokens = await issueTokenPair(db, config, user, req, tokenRow.expires_at);
     sendJson(res, 200, { user, tokens });
   });
 

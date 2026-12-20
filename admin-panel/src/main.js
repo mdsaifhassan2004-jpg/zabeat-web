@@ -62,7 +62,8 @@ async function bootstrap() {
       root.appendChild(el('div', { className: 'auth-panel', style: { minHeight: '100vh' } }, [
         el('div', { className: 'auth-card' }, [
           el('h2', { text: 'Customer Account' }),
-          el('p', { text: 'Customer ordering is available in the Zabeat Flutter mobile app. Use a Restaurant Owner, Delivery Partner, or Admin account to access this web console.' }),
+          el('p', { text: 'Customer ordering is available in the Zabeat Web App (/order). Use a Restaurant Owner, Delivery Partner, or Admin account to access this operations console.' }),
+          el('a', { href: '/order', className: 'btn btn-secondary btn-block', text: 'Open Customer Web App (/order)', style: { textAlign: 'center', marginBottom: '10px', display: 'block', textDecoration: 'none' } }),
           el('button', {
             className: 'btn btn-primary btn-block',
             text: 'Sign out',

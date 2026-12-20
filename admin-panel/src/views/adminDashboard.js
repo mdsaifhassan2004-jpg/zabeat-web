@@ -71,7 +71,7 @@ export async function renderAdminDashboard(container, navigate) {
           formatMoney(o.total_amount, o.currency),
           formatDate(o.created_at),
         ]),
-        'No orders yet. Orders placed via the Flutter app or API appear here.'
+        'No orders yet. Orders placed via the Zabeat Web App (/order) or API appear here.'
       ),
     ]));
   } catch (err) {
