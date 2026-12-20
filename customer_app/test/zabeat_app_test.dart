@@ -17,9 +17,9 @@ import 'package:zabeat_customer/src/screens/orders_screen.dart';
 import 'package:zabeat_customer/src/screens/payment_screen.dart';
 import 'package:zabeat_customer/src/screens/profile_screen.dart';
 import 'package:zabeat_customer/src/screens/restaurant_detail_screen.dart';
-import 'package:zabeat_customer/src/services/api_client.dart';
-import 'package:zabeat_customer/src/services/token_storage.dart';
-import 'package:zabeat_customer/src/services/zabeat_api.dart';
+import 'package:zabeat_customer/src/screens/services/api_client.dart';
+import 'package:zabeat_customer/src/screens/services/token_storage.dart';
+import 'package:zabeat_customer/src/screens/services/zabeat_api.dart';
 import 'package:zabeat_customer/src/state/app_state.dart';
 import 'package:zabeat_customer/src/widgets/common_widgets.dart';
 

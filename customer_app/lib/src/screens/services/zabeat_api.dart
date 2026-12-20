@@ -1,4 +1,4 @@
-import '../models/models.dart';
+import '../../models/models.dart';
 import 'api_client.dart';
 
 class ZabeatApi {

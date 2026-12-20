@@ -1,8 +1,8 @@
 import 'package:flutter/foundation.dart';
 
 import '../models/models.dart';
-import '../services/api_client.dart';
-import '../services/zabeat_api.dart';
+import '../screens/services/api_client.dart';
+import '../screens/services/zabeat_api.dart';
 
 class ZabeatAppState extends ChangeNotifier {
   ZabeatAppState({ZabeatApi? api}) : api = api ?? ZabeatApi(ApiClient()) {

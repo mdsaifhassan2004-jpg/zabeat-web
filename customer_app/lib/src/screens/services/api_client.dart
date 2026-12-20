@@ -3,8 +3,8 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import '../core/config.dart';
-import '../models/models.dart';
+import '../../core/config.dart';
+import '../../models/models.dart';
 import 'token_storage.dart';
 
 class ApiException implements Exception {
