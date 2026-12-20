@@ -1,4 +1,4 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 
 class ZabeatColors {
   static const Color orange = Color(0xFFF97316);
