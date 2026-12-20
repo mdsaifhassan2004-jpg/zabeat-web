@@ -8,7 +8,7 @@ import {
   decryptSmallSecret,
   roundMoney,
 } from '../../utils/crypto.js';
-import { badRequest, notFound, forbidden, conflict } from '../../utils/errors.js';
+import { AppError, badRequest, notFound, forbidden, conflict } from '../../utils/errors.js';
 import { cleanString, validateEnum, validateNumber, parseJsonSafe, parsePagination } from '../../utils/validator.js';
 import { sendJson } from '../../utils/http.js';
 import { requireAuth } from '../../middleware/auth.js';
@@ -336,14 +336,22 @@ export function registerOrderRoutes(router) {
     });
 
     const commissionRate = await getEffectiveCommissionPercent(db, restaurant);
-    const couponCheck = cartSummary.couponCode
-      ? await evaluateCoupon(db, {
+    let couponCheck = { coupon: null, discount: 0 };
+    if (cartSummary.couponCode) {
+      try {
+        couponCheck = await evaluateCoupon(db, {
           code: cartSummary.couponCode,
           userId: user.id,
           restaurantId: restaurant.id,
           subtotal: cartSummary.pricing.subtotal,
-        })
-      : { coupon: null, discount: 0 };
+        });
+      } catch (error) {
+        if (error instanceof AppError && error.code.startsWith('COUPON_')) {
+          throw conflict(error.message, error.code);
+        }
+        throw error;
+      }
+    }
 
     const taxPercent = Number(await getSetting(db, 'tax_percent', config.defaults.taxPercent));
     const taxable = Math.max(0, cartSummary.pricing.subtotal - couponCheck.discount);

@@ -75,10 +75,10 @@ export function registerDeliveryRoutes(router) {
     await ctx.db.run(
       `UPDATE delivery_partners
        SET is_online = ?, current_latitude = COALESCE(?, current_latitude),
-           current_longitude = COALESCE(?, current_longitude), last_location_at = CASE WHEN ? THEN ? ELSE last_location_at END,
+           current_longitude = COALESCE(?, current_longitude), last_location_at = CASE WHEN ? <> 0 THEN ? ELSE last_location_at END,
            updated_at = ?
        WHERE id = ?`,
-      [isOnline ? 1 : 0, lat, lng, lat !== null, now, now, partner.id]
+      [isOnline ? 1 : 0, lat, lng, lat !== null ? 1 : 0, now, now, partner.id]
     );
     sendJson(ctx.res, 200, { partner: await getPartnerForUser(ctx.db, ctx.user.id) });
   });
